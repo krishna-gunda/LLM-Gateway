@@ -1,0 +1,17 @@
+# Secrets / local config
+.env
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local data (DB files not committed; knowledge.json is committed)
+data/*.db
+*.db
+
+# Phase 7b eval artifacts: track meta files only, not generated reports/CSVs
+eval/results/*
+!eval/results/.gitkeep
+!eval/results/*.meta.json

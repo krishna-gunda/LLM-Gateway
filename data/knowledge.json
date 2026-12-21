@@ -1,0 +1,31 @@
+{
+  "facts": {
+    "python": "Python is a popular programming language known for readable syntax and a large ecosystem.",
+    "fastapi": "FastAPI is a Python web framework for building APIs quickly with type hints and automatic docs.",
+    "gemini": "Gemini is Google's family of AI models that can understand and generate text and other content.",
+    "sqlite": "SQLite is a small file-based SQL database that stores data in a single file.",
+    "api": "An API is a way for software systems to talk to each other using defined requests and responses.",
+    "rate limit": "A rate limit restricts how many requests a client can make in a period of time.",
+    "retry": "A retry means trying the same operation again after a temporary failure.",
+    "fallback": "A fallback is a backup option used when the first option fails.",
+    "latency": "Latency is the time it takes to get a response after making a request.",
+    "token": "In LLMs, a token is a small chunk of text used for counting input and output.",
+    "smartllm gateway": "SmartLLM Gateway is a small FastAPI learning project that routes questions to Gemini models, supports retries/fallback, and can run a small tool-using agent."
+  },
+  "aliases": {
+    "py": "python",
+    "python language": "python",
+    "fast api": "fastapi",
+    "google gemini": "gemini",
+    "database": "sqlite",
+    "rate limiting": "rate limit",
+    "retries": "retry",
+    "fallback model": "fallback",
+    "response time": "latency",
+    "tokens": "token",
+    "smartllm": "smartllm gateway",
+    "gateway project": "smartllm gateway",
+    "project": "smartllm gateway",
+    "this project": "smartllm gateway"
+  }
+}
