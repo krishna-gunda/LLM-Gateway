@@ -11,9 +11,12 @@ import pytest
 
 from app.config import Settings
 from app.core.providers import (
+    AuthenticationError,
     ModelNotFoundError,
     ProviderResult,
     RateLimitError,
+    ServerError,
+    TimeoutError as ProviderTimeoutError,
 )
 from app.database.connection import create_db_engine
 from app.database.repository import Repository
@@ -252,3 +255,78 @@ def test_answer_is_truncated_before_it_reaches_the_judge(judge_env):
     user_block = captured["messages"][1]["content"]
     assert "<answer>\n" + "A" * 4000 + "\n</answer>" in user_block
     assert "A" * 4001 not in user_block
+
+
+def test_required_facts_are_passed_as_a_checklist(judge_env):
+    settings, repository = judge_env
+    captured = {}
+
+    def fake_call(model, messages):
+        captured["messages"] = messages
+        return _result(_payload_text())
+
+    case = _case(required_facts=[["alpha", "beta"], ["gamma"]])
+    judge(case, "alpha and gamma", fake_call, request_id="REQ1", settings=settings, repository=repository, prices=PRICES)
+    user_block = captured["messages"][1]["content"]
+    assert "<required_facts_checklist>\n- alpha | beta\n- gamma\n</required_facts_checklist>" in user_block
+
+
+def test_retryable_non_rate_limit_error_retries_up_to_two_times(judge_env):
+    settings, repository = judge_env
+    attempts = []
+
+    def flaky_call(model, messages):
+        attempts.append(len(attempts) + 1)
+        if len(attempts) <= 2:
+            raise ServerError(status_code=503)
+        return _result(_payload_text())
+
+    result = judge(
+        _case(), "4.", flaky_call, request_id="REQ1", settings=settings, repository=repository, prices=PRICES
+    )
+    assert result.verdict == "PASS"
+    assert attempts == [1, 2, 3]
+    stored = _stored_calls()
+    assert len(stored) == 3
+    assert [row[3] for row in stored] == ["error", "error", "ok"]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        RateLimitError(status_code=429),
+        AuthenticationError(status_code=401),
+    ],
+)
+def test_rate_limit_and_auth_errors_are_not_retried_by_judge(judge_env, error):
+    settings, repository = judge_env
+    attempts = []
+
+    def failing_call(model, messages):
+        attempts.append(len(attempts) + 1)
+        raise error
+
+    result = judge(
+        _case(), "4.", failing_call, request_id="REQ1", settings=settings, repository=repository, prices=PRICES
+    )
+    assert result.verdict == "NEEDS_REVIEW"
+    assert result.valid is False
+    assert attempts == [1]
+    assert len(_stored_calls()) == 1
+
+
+def test_retryable_exhaustion_becomes_needs_review_after_three_attempts(judge_env):
+    settings, repository = judge_env
+    attempts = []
+
+    def failing_call(model, messages):
+        attempts.append(len(attempts) + 1)
+        raise ProviderTimeoutError()
+
+    result = judge(
+        _case(), "4.", failing_call, request_id="REQ1", settings=settings, repository=repository, prices=PRICES
+    )
+    assert result.verdict == "NEEDS_REVIEW"
+    assert result.valid is False
+    assert attempts == [1, 2, 3]
+    assert len(_stored_calls()) == 3

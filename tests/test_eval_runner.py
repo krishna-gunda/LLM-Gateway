@@ -12,10 +12,14 @@ from typing import Any
 import httpx
 import pytest
 
+from app.core.providers import ProviderResult
 from app.database.connection import create_db_engine, resolve_database_url
+from app.database.models import LlmCallRow
 from app.database.repository import Repository
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 from eval import run_eval
-from eval._common import get_eval_run
+from eval._common import get_eval_run, make_meta, sha256_file, sha256_files, write_json
 
 API_KEY = "UNIT_TEST_API_KEY"
 
@@ -87,6 +91,7 @@ def _settings(tmp_path: Path) -> SimpleNamespace:
         model_judge="m-judge",
         rate_limit_per_minute=20,
         request_timeout=5.0,
+        max_output_tokens=2048,
     )
 
 
@@ -156,6 +161,8 @@ def _handler(
             status = rule[count - 1]
             if status == "timeout":
                 raise httpx.TimeoutException("forced timeout", request=request)
+            if status == "connect_error":
+                raise httpx.ConnectError("forced connect error", request=request)
             if int(status) == 200:
                 return httpx.Response(200, json=_chat_payload(question))
             return httpx.Response(int(status), json={"detail": "forced"})
@@ -169,8 +176,8 @@ def _client(handler: Any) -> httpx.Client:
 
 
 def _judge(recorder: list[dict]) -> Any:
-    def judge_fn(**kwargs: Any) -> Any:
-        recorder.append(kwargs)
+    def judge_fn(case: Any, answer: str, **kwargs: Any) -> Any:
+        recorder.append({"case": case, "answer": answer, **kwargs})
         return SimpleNamespace(
             score=1.0,
             verdict="PASS",
@@ -197,6 +204,82 @@ def _base_args(dataset: Path) -> list[str]:
         "0",
         "--yes",
     ]
+
+
+def test_judge_enabled_case_uses_real_judge_contract_without_typeerror(tmp_path, monkeypatch):
+    dataset = _write_dataset(tmp_path)
+    settings = _settings(tmp_path)
+    settings.gemini_api_key = "fake-gemini-key"
+    settings.max_retries = 0
+    settings.backoff_base_seconds = 0.01
+    settings.backoff_max_seconds = 0.02
+    settings.total_deadline_seconds = 60.0
+    # Real judge() expects pydantic-like model_copy(); provide a minimal shim.
+    base = vars(settings).copy()
+    settings.model_copy = lambda update=None: SimpleNamespace(**{**base, **(update or {})})
+    repository = _repository()
+    calls: list[dict] = []
+    provider_inits: list[dict] = []
+    judge_calls: list[dict] = []
+
+    class FakeGeminiProvider:
+        def __init__(self, *, api_key, timeout_seconds, max_output_tokens):
+            provider_inits.append(
+                {
+                    "api_key": api_key,
+                    "timeout_seconds": timeout_seconds,
+                    "max_output_tokens": max_output_tokens,
+                }
+            )
+
+        def complete(self, model, messages):
+            judge_calls.append({"model": model, "messages": messages})
+            return ProviderResult(
+                text='{"score":1.0,"verdict":"PASS","reason":"ok","missing_facts":[],"unsupported_claims":[]}',
+                model=model,
+                input_tokens=10,
+                output_tokens=5,
+                total_tokens=15,
+                latency_ms=1.0,
+            )
+
+    monkeypatch.setattr(run_eval, "GeminiProvider", FakeGeminiProvider)
+
+    code = run_eval.run(
+        _base_args(dataset),
+        settings=settings,
+        repository=repository,
+        client=_client(_handler(calls)),
+        sleep_fn=lambda _: None,
+        emit=lambda _: None,
+        results_dir=tmp_path / "results",
+        price_file=settings.prices_path,
+    )
+
+    assert code == 0
+    assert len(provider_inits) == 1
+    assert len(judge_calls) == 1
+    assert judge_calls[0]["model"] == "m-judge"
+    assert "C002" in str(judge_calls[0]["messages"])
+
+    results = {row["test_case_id"]: row for row in repository.results_for_run("phase7b-auto")}
+    assert results["C002"]["final_status"] == "PASS"
+    assert results["C002"]["judge_verdict"] == "PASS"
+
+    engine = create_db_engine(resolve_database_url(os.environ["DATABASE_URL"]))
+    try:
+        with Session(engine) as session:
+            judge_rows = session.scalars(
+                select(LlmCallRow).where(
+                    LlmCallRow.eval_run_id == "phase7b-auto",
+                    LlmCallRow.purpose == "judge",
+                )
+            ).all()
+    finally:
+        engine.dispose()
+    assert len(judge_rows) == 1
+    assert judge_rows[0].status == "ok"
+    assert judge_rows[0].model == "m-judge"
 
 
 def test_runner_scores_cases_and_judges_once(tmp_path):
@@ -229,8 +312,11 @@ def test_runner_scores_cases_and_judges_once(tmp_path):
     assert results["C003"]["tool_correct"] is True
     assert results["C003"]["args_correct"] is True
     assert len(judges) == 1
+    assert judges[0]["case"].id == "C002"
+    assert judges[0]["answer"] == "beta"
     assert judges[0]["request_id"] == "req-Q-C002"
     assert judges[0]["eval_run_id"] == "phase7b-auto"
+    assert "call" not in judges[0]
     assert sleeps == [0.0, 0.0]
 
     chat_headers = [call["headers"] for call in calls if call["url"].endswith("/chat")]
@@ -243,8 +329,12 @@ def test_runner_scores_cases_and_judges_once(tmp_path):
     assert "m-judge" in text
 
 
-def test_rules_fail_never_calls_judge(tmp_path):
-    dataset = _write_dataset(tmp_path)
+def test_hard_rule_failure_never_calls_judge(tmp_path):
+    # Phase 7c policy: missing required facts go to the judge for judge=true cases,
+    # but hard rule failures (forbidden phrases, wrong tool/args) still bypass it.
+    cases = json.loads(json.dumps(CASES))
+    cases[1]["forbidden_phrases"] = ["wrong"]
+    dataset = _write_dataset(tmp_path, cases)
     settings = _settings(tmp_path)
     repository = _repository()
     judges: list[dict] = []
@@ -266,6 +356,34 @@ def test_rules_fail_never_calls_judge(tmp_path):
     result = next(row for row in repository.results_for_run("phase7b-auto") if row["test_case_id"] == "C002")
     assert result["final_status"] == "FAIL"
     assert result["rule_passed"] is False
+    assert "forbidden phrase" in result["reason"]
+
+
+def test_judge_decides_when_required_facts_are_missing(tmp_path):
+    dataset = _write_dataset(tmp_path)
+    settings = _settings(tmp_path)
+    repository = _repository()
+    judges: list[dict] = []
+
+    code = run_eval.run(
+        _base_args(dataset),
+        settings=settings,
+        repository=repository,
+        client=_client(_handler([], overrides={"Q-C002": _chat_payload("Q-C002", answer="wrong")})),
+        judge_fn=_judge(judges),
+        sleep_fn=lambda _: None,
+        emit=lambda _: None,
+        results_dir=tmp_path / "results",
+        price_file=settings.prices_path,
+    )
+
+    assert code == 0
+    assert len(judges) == 1
+    assert judges[0]["case"].id == "C002"
+    result = next(row for row in repository.results_for_run("phase7b-auto") if row["test_case_id"] == "C002")
+    assert result["final_status"] == "PASS"
+    assert result["required_fact_score"] == 0.0
+    assert result["judge_verdict"] == "PASS"
 
 
 def test_resume_skips_completed_cases(tmp_path):
@@ -302,7 +420,75 @@ def test_resume_skips_completed_cases(tmp_path):
     assert len(repository.results_for_run("phase7b-auto")) == 3
 
 
-def test_429_then_success_after_cooldown(tmp_path):
+def test_existing_run_with_stale_scoring_metadata_is_rejected(tmp_path):
+    dataset = _write_dataset(tmp_path)
+    settings = _settings(tmp_path)
+    repository = _repository()
+    dataset_sha = hashlib.sha256(dataset.read_bytes()).hexdigest()
+    repository.create_run(
+        run_id="phase7b-auto",
+        strategy="auto",
+        dataset_name=str(dataset),
+        dataset_sha256=dataset_sha,
+        planned_cases=len(CASES),
+    )
+    results_dir = tmp_path / "results"
+    results_dir.mkdir()
+    (results_dir / "phase7b-auto.meta.json").write_text(
+        json.dumps({"dataset_sha256": dataset_sha}),
+        encoding="utf-8",
+    )
+    calls: list[dict] = []
+    emitted: list[str] = []
+
+    code = run_eval.run(
+        _base_args(dataset),
+        settings=settings,
+        repository=repository,
+        client=_client(_handler(calls)),
+        sleep_fn=lambda _: None,
+        emit=emitted.append,
+        results_dir=results_dir,
+        price_file=settings.prices_path,
+    )
+
+    assert code == 2
+    assert calls == []
+    assert any("missing or mismatched metadata hashes" in line for line in emitted)
+
+
+def test_existing_run_with_different_dataset_is_rejected(tmp_path):
+    dataset = _write_dataset(tmp_path)
+    settings = _settings(tmp_path)
+    repository = _repository()
+    repository.create_run(
+        run_id="phase7b-auto",
+        strategy="auto",
+        dataset_name=str(dataset),
+        dataset_sha256="0" * 64,
+        planned_cases=len(CASES),
+    )
+    calls: list[dict] = []
+    emitted: list[str] = []
+
+    code = run_eval.run(
+        _base_args(dataset),
+        settings=settings,
+        repository=repository,
+        client=_client(_handler(calls)),
+        sleep_fn=lambda _: None,
+        emit=emitted.append,
+        results_dir=tmp_path / "results",
+        price_file=settings.prices_path,
+    )
+
+    assert code == 2
+    assert calls == []
+    assert any("different dataset_sha256" in line for line in emitted)
+
+
+def test_429_then_success_after_cooldown(tmp_path, monkeypatch):
+    monkeypatch.setenv("EVAL_RATE_LIMIT_PAUSE_SECONDS", "12.5")
     dataset = _write_dataset(tmp_path)
     settings = _settings(tmp_path)
     repository = _repository()
@@ -321,9 +507,39 @@ def test_429_then_success_after_cooldown(tmp_path):
     )
 
     assert code == 0
-    assert sleeps == [0.0, 0.0, 0.0]
+    # 12.5s quota pause before retrying the 429 case, then normal cooldown/pace.
+    assert sleeps == [12.5, 0.0, 0.0]
     result = next(row for row in repository.results_for_run("phase7b-auto") if row["test_case_id"] == "C001")
     assert result["final_status"] == "PASS"
+
+
+def test_429_exhaustion_stops_without_saving_error_row(tmp_path, monkeypatch):
+    monkeypatch.setenv("EVAL_RATE_LIMIT_PAUSE_SECONDS", "60")
+    dataset = _write_dataset(tmp_path)
+    settings = _settings(tmp_path)
+    repository = _repository()
+    sleeps: list[float] = []
+    calls: list[dict] = []
+    emitted: list[str] = []
+
+    code = run_eval.run(
+        _base_args(dataset),
+        settings=settings,
+        repository=repository,
+        client=_client(_handler(calls, overrides={"Q-C001": 429})),
+        judge_fn=_judge([]),
+        sleep_fn=sleeps.append,
+        emit=emitted.append,
+        results_dir=tmp_path / "results",
+        price_file=settings.prices_path,
+    )
+
+    assert code == 2
+    assert len([call for call in calls if call["url"].endswith("/chat")]) == 1 + run_eval.MAX_RATE_LIMIT_RETRIES
+    assert sleeps == [60.0, 60.0, 60.0]
+    assert any("rate or daily quota exhausted; resume later with the same command" in line for line in emitted)
+    assert repository.results_for_run("phase7b-auto") == []
+    assert get_eval_run(repository, "phase7b-auto")["completed_at"] is None
 
 
 def test_timeout_retries_once_then_marks_error(tmp_path):
@@ -356,7 +572,7 @@ def test_reason_and_excerpt_are_capped(tmp_path):
     settings = _settings(tmp_path)
     repository = _repository()
 
-    def long_judge(**_: Any) -> Any:
+    def long_judge(*_: Any, **__: Any) -> Any:
         return SimpleNamespace(
             score=1.0,
             verdict="PASS",
@@ -433,7 +649,168 @@ def test_repeated_failure_becomes_error_and_run_continues(tmp_path):
     assert results["C001"] == "ERROR"
     assert results["C002"] == "PASS"
     assert results["C003"] == "PASS"
+    # Phase 7c: a run containing ERROR cases is not marked complete.
+    assert get_eval_run(repository, "phase7b-auto")["completed_at"] is None
+
+
+def test_three_consecutive_connect_errors_stop_without_saving_those_cases(tmp_path):
+    dataset = _write_dataset(tmp_path)
+    settings = _settings(tmp_path)
+    repository = _repository()
+    calls: list[dict] = []
+    emitted: list[str] = []
+
+    code = run_eval.run(
+        _base_args(dataset),
+        settings=settings,
+        repository=repository,
+        client=_client(_handler(calls, overrides={q: ["connect_error", "connect_error"] for q in ANSWERS})),
+        judge_fn=_judge([]),
+        sleep_fn=lambda _: None,
+        emit=emitted.append,
+        results_dir=tmp_path / "results",
+        price_file=settings.prices_path,
+    )
+
+    assert code == 2
+    assert any("3 consecutive connection errors" in line and "gateway unreachable" in line for line in emitted)
+    assert repository.results_for_run("phase7b-auto") == []
+    assert get_eval_run(repository, "phase7b-auto")["completed_at"] is None
+
+
+def test_non_consecutive_connect_errors_save_error_and_continue(tmp_path):
+    dataset = _write_dataset(tmp_path)
+    settings = _settings(tmp_path)
+    repository = _repository()
+    emitted: list[str] = []
+
+    code = run_eval.run(
+        _base_args(dataset),
+        settings=settings,
+        repository=repository,
+        client=_client(_handler([], overrides={"Q-C001": ["connect_error", "connect_error"]})),
+        judge_fn=_judge([]),
+        sleep_fn=lambda _: None,
+        emit=emitted.append,
+        results_dir=tmp_path / "results",
+        price_file=settings.prices_path,
+    )
+
+    assert code == 0
+    results = {row["test_case_id"]: row["final_status"] for row in repository.results_for_run("phase7b-auto")}
+    assert results == {"C001": "ERROR", "C002": "PASS", "C003": "PASS"}
+    assert get_eval_run(repository, "phase7b-auto")["completed_at"] is None
+    summary = "\n".join(emitted)
+    assert "1 ERROR cases remain" in summary
+    assert "--retry-errors" in summary
+
+
+def test_retry_errors_reattempts_only_error_cases_and_completes(tmp_path):
+    dataset = _write_dataset(tmp_path)
+    settings = _settings(tmp_path)
+    repository = _repository()
+    repository.save_result(
+        run_id="phase7b-auto",
+        test_case_id="C001",
+        strategy="auto",
+        category="simple",
+        expected_category="simple",
+        rule_passed=False,
+        required_fact_score=0.0,
+        final_status="ERROR",
+        reason="HTTP 503",
+    )
+    for case_id, category in (("C002", "medium"), ("C003", "agent")):
+        repository.save_result(
+            run_id="phase7b-auto",
+            test_case_id=case_id,
+            strategy="auto",
+            category=category,
+            expected_category=category,
+            rule_passed=True,
+            required_fact_score=1.0,
+            final_status="PASS",
+        )
+    calls: list[dict] = []
+
+    code = run_eval.run(
+        _base_args(dataset) + ["--retry-errors"],
+        settings=settings,
+        repository=repository,
+        client=_client(_handler(calls)),
+        judge_fn=_judge([]),
+        sleep_fn=lambda _: None,
+        emit=lambda _: None,
+        results_dir=tmp_path / "results",
+        price_file=settings.prices_path,
+    )
+
+    assert code == 0
+    chats = [call for call in calls if call["url"].endswith("/chat")]
+    assert len(chats) == 1
+    results = {row["test_case_id"]: row for row in repository.results_for_run("phase7b-auto")}
+    assert set(results) == {"C001", "C002", "C003"}
+    assert results["C001"]["final_status"] == "PASS"
+    assert results["C001"]["reason"] != "HTTP 503"
     assert get_eval_run(repository, "phase7b-auto")["completed_at"] is not None
+
+
+def test_error_outside_limit_prevents_run_completion(tmp_path):
+    dataset = _write_dataset(tmp_path)
+    settings = _settings(tmp_path)
+    repository = _repository()
+    repository.create_run(
+        run_id="phase7b-auto",
+        strategy="auto",
+        dataset_name=str(dataset),
+        dataset_sha256=hashlib.sha256(dataset.read_bytes()).hexdigest(),
+        planned_cases=1,
+        started_at="2026-12-22T00:00:00.000+00:00",
+    )
+    results_dir = tmp_path / "results"
+    results_dir.mkdir()
+
+    write_meta = make_meta(
+        run_id="phase7b-auto",
+        strategy="auto",
+        dataset_path=dataset,
+        dataset_sha256=hashlib.sha256(dataset.read_bytes()).hexdigest(),
+        settings=settings,
+        pace_seconds=0.0,
+        cooldown_seconds=0.0,
+        allow_changed_dataset=False,
+        classifier_sha256=sha256_file(run_eval.CLASSIFIER_FILE),
+        prices_sha256=sha256_file(settings.prices_path),
+        scoring_sha256=sha256_files(run_eval.SCORING_FILES),
+        started_at="2026-12-22T00:00:00.000+00:00",
+    )
+    write_json(results_dir / "phase7b-auto.meta.json", write_meta)
+    repository.save_result(
+        run_id="phase7b-auto",
+        test_case_id="C002",
+        strategy="auto",
+        category="medium",
+        expected_category="medium",
+        rule_passed=False,
+        required_fact_score=0.0,
+        final_status="ERROR",
+        reason="previous ERROR outside current limit",
+    )
+
+    code = run_eval.run(
+        _base_args(dataset) + ["--limit", "1"],
+        settings=settings,
+        repository=repository,
+        client=_client(_handler([])),
+        judge_fn=_judge([]),
+        sleep_fn=lambda _: None,
+        emit=lambda _: None,
+        results_dir=results_dir,
+        price_file=settings.prices_path,
+    )
+
+    assert code == 0
+    assert get_eval_run(repository, "phase7b-auto")["completed_at"] is None
 
 
 def test_401_aborts_immediately(tmp_path):
@@ -656,6 +1033,7 @@ def test_meta_has_traceability_without_secrets(tmp_path):
     assert meta["dataset_sha256"] == hashlib.sha256(dataset.read_bytes()).hexdigest()
     assert meta["classifier_sha256"] == hashlib.sha256(Path(run_eval.CLASSIFIER_FILE).read_bytes()).hexdigest()
     assert meta["prices_sha256"] == hashlib.sha256(Path(settings.prices_path).read_bytes()).hexdigest()
+    assert meta["scoring_sha256"] == sha256_files(run_eval.SCORING_FILES)
     assert meta["MODEL_SIMPLE"] == "m-simple"
     assert meta["MODEL_JUDGE"] == "m-judge"
     assert meta["allow_changed_dataset"] is False

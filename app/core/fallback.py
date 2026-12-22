@@ -5,6 +5,12 @@ This module wraps a provider call with:
 - exponential backoff waits
 - fallback to another model (when allowed)
 
+Free-only safety:
+- model lists come from validated Settings; this module never invents a model
+  and never selects a paid tier or paid fallback
+- a 429 Free Tier quota/rate-limit is terminal: no retry and no fallback
+- authentication and model-access errors stop immediately
+
 It is independent of FastAPI and does not call the Gemini SDK directly.
 It only understands our provider error classes.
 
@@ -32,6 +38,7 @@ from app.core.providers import (
     ModelNotFoundError,
     ProviderError,
     ProviderResult,
+    RateLimitError,
     UnknownProviderError,
 )
 
@@ -94,16 +101,24 @@ def _normalize_models(models: list[str]) -> list[str]:
 
 
 def _is_stop_immediately(exc: ProviderError) -> bool:
-    # These should not be retried and should not fall back to another model.
-    return isinstance(exc, (AuthenticationError, BadRequestError, UnknownProviderError))
+    # No retry and no fallback. RateLimitError is included so an exhausted Free
+    # Tier quota stops safely instead of looking for a paid alternative.
+    return isinstance(
+        exc,
+        (
+            AuthenticationError,
+            BadRequestError,
+            ModelNotFoundError,
+            RateLimitError,
+            UnknownProviderError,
+        ),
+    )
 
 
 def _should_try_fallback(exc: ProviderError) -> bool:
-    # After a model is exhausted on retryable errors we can fall back.
-    # Model-not-found and empty-response also move to fallback (special rules below).
-    if isinstance(exc, (AuthenticationError, BadRequestError, UnknownProviderError)):
-        return False
-    return True
+    # Fallback is only ever another model from the validated settings list.
+    # Quota exhaustion and access/config errors stop immediately.
+    return not _is_stop_immediately(exc)
 
 
 def _log_attempt(request_id: str | None, record: AttemptRecord) -> None:
@@ -224,6 +239,14 @@ def run(
                 _log_attempt(request_id, record)
                 last_error = exc
 
+                if isinstance(exc, RateLimitError):
+                    logger.warning(
+                        "free_tier_quota_stop request_id=%s model=%s http_status=%s",
+                        request_id,
+                        model,
+                        exc.status_code,
+                    )
+
                 # Stop-immediately errors: no retry, no fallback.
                 if _is_stop_immediately(exc):
                     _attach_attempts(exc, attempts)
@@ -234,9 +257,8 @@ def run(
                 if isinstance(exc, EmptyResponseError):
                     break
 
-                # Model not found: no retry on this model; go straight to fallback.
-                if isinstance(exc, ModelNotFoundError):
-                    break
+                # Model-not-found is handled above as a stop-immediately error so a
+                # bad model ID is reported instead of being masked by fallback.
 
                 # Retryable errors: retry same model if budget remains.
                 retries_used = attempt_number - 1

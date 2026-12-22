@@ -58,7 +58,13 @@ def test_real_datasets_load_with_required_counts_and_unique_ids():
         "agent": 10,
     }
     assert all(case.expected_category in {"simple", "medium", "complex"} for case in test)
-    assert all(case.judge == (case.category == "complex") for case in test)
+    # Phase 7c: T016/T017/T019 additionally opt into judge grading for phrasing.
+    phase7c_extra_judge_cases = {"T016", "T017", "T019"}
+    assert all(
+        case.judge == (case.category == "complex" or case.id in phase7c_extra_judge_cases)
+        for case in test
+    )
+    assert sum(case.judge for case in test) == 13
 
 
 def test_real_datasets_use_only_registered_tools():

@@ -21,6 +21,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from app import config
 from app.agent.agent import run_agent
 from app.config import Settings
 from app.core.cache import ResponseCache
@@ -153,6 +154,8 @@ def create_app(
     None, we load from environment variables / .env using the Settings class.
     """
     settings = settings or Settings()
+    # A caller-supplied Settings object cannot bypass Free Tier enforcement.
+    config.enforce_free_tier_models(settings)
     expected_key = _require_api_key(settings)
     limiter = rate_limiter or RateLimiter(limit=settings.rate_limit_per_minute)
 

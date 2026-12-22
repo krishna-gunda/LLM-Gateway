@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+from app import config
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 REAL_DB_PATH = PROJECT_ROOT / "data" / "smartllm.db"
 
@@ -46,3 +48,16 @@ def isolate_gateway_database(monkeypatch, tmp_path, real_db_baseline):
     assert real_db_snapshot() == real_db_baseline, (
         "A test created or modified data/smartllm.db; tests must use temp databases only"
     )
+
+
+@pytest.fixture(autouse=True)
+def allow_legacy_test_model_ids(monkeypatch, request):
+    """Isolate legacy placeholder model IDs to pytest only.
+
+    Production validation is unconditional and has no env/setting bypass.
+    Tests marked @pytest.mark.free_tier_enforcement opt out of this patch so
+    they exercise the real validator. monkeypatch reverts the patch per test.
+    """
+    if request.node.get_closest_marker("free_tier_enforcement"):
+        return
+    monkeypatch.setattr(config, "enforce_free_tier_models", lambda settings: None)

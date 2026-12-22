@@ -199,30 +199,27 @@ def test_stop_immediately_errors_no_retry_no_fallback(exc_type) -> None:
     assert calls == ["primary"]
 
 
-def test_model_not_found_goes_to_fallback_without_retry() -> None:
+def test_model_not_found_stops_without_fallback() -> None:
     settings = make_settings(max_retries=3)
     calls: list[str] = []
 
     def call(model, messages):
         calls.append(model)
-        if model == "primary":
-            raise ModelNotFoundError(status_code=404, original_error_type="ClientError")
-        return ok_result(model)
+        raise ModelNotFoundError(status_code=404, original_error_type="ClientError")
 
-    result = run(
-        call=call,
-        models=["primary", "fallback"],
-        messages=[{"role": "user", "content": "hi"}],
-        settings=settings,
-        sleep=lambda s: (_ for _ in ()).throw(AssertionError("should not sleep")),
-        clock=fake_clock([0, 0.1, 0.2, 0.3]),
-        request_id="r7",
-    )
+    with pytest.raises(ModelNotFoundError):
+        run(
+            call=call,
+            models=["primary", "fallback"],
+            messages=[{"role": "user", "content": "hi"}],
+            settings=settings,
+            sleep=lambda s: (_ for _ in ()).throw(AssertionError("should not sleep")),
+            clock=fake_clock([0, 0.1, 0.2, 0.3]),
+            request_id="r7",
+        )
 
-    assert calls == ["primary", "fallback"]
-    assert result.fallback_used is True
-    # retry_count counts repeat attempts on the SAME model (fallback switch is not a retry)
-    assert result.retry_count == 0
+    # A bad model ID is reported instead of being masked by a fallback model.
+    assert calls == ["primary"]
 
 
 def test_empty_response_moves_to_fallback_once() -> None:
@@ -357,25 +354,26 @@ def test_duplicate_or_empty_fallback_not_attempted() -> None:
     assert [a.model for a in exc_info.value.attempts] == ["primary"]
 
 
-def test_rate_limit_retries_then_falls_back() -> None:
+def test_rate_limit_stops_without_retry_or_fallback() -> None:
     settings = make_settings(max_retries=1)
     sleeps: list[float] = []
+    calls: list[str] = []
 
     def call(model, messages):
-        if model == "primary":
-            raise RateLimitError(status_code=429, original_error_type="ClientError")
-        return ok_result(model)
+        calls.append(model)
+        raise RateLimitError(status_code=429, original_error_type="ClientError")
 
-    result = run(
-        call=call,
-        models=["primary", "fallback"],
-        messages=[{"role": "user", "content": "hi"}],
-        settings=settings,
-        sleep=lambda s: sleeps.append(s),
-        clock=fake_clock([i * 0.1 for i in range(20)]),
-        request_id="r13",
-    )
+    with pytest.raises(RateLimitError):
+        run(
+            call=call,
+            models=["primary", "fallback"],
+            messages=[{"role": "user", "content": "hi"}],
+            settings=settings,
+            sleep=lambda s: sleeps.append(s),
+            clock=fake_clock([i * 0.1 for i in range(20)]),
+            request_id="r13",
+        )
 
-    assert result.fallback_used is True
-    assert [a.model for a in result.attempts] == ["primary", "primary", "fallback"]
-    assert sleeps == [1.0]
+    # Free Tier quota/rate-limit exhaustion must not retry or try a paid alternative.
+    assert calls == ["primary"]
+    assert sleeps == []

@@ -89,6 +89,52 @@ def test_args_subset_and_case_insensitive_order_id():
     assert missing.passed is False
 
 
+@pytest.mark.parametrize(
+    ("actual", "expected_args_correct"),
+    [
+        ({"expression": "17*23"}, True),
+        ({"expression": "17 * 23"}, True),
+        ({"expression": "391"}, True),
+        ({"expression": "23*17"}, True),
+        ({"expression": "17*24"}, False),
+        ({"expression": "1/0"}, False),
+        ({}, False),
+    ],
+)
+def test_calculator_args_accept_whitespace_and_equivalent_values(actual, expected_args_correct):
+    case = {
+        "required_facts": [["391"]],
+        "expected_tool": "calculator",
+        "expected_args": {"expression": "17*23"},
+    }
+    calls = [{"name": "calculator", "arguments": actual}]
+    result = score_rules(case, "17 times 23 is 391.", calls)
+    assert result.args_correct is expected_args_correct
+    assert result.tool_correct is True
+    assert result.passed is expected_args_correct
+
+
+@pytest.mark.parametrize(
+    ("actual", "expected_args_correct"),
+    [
+        ({"expression": "(12+8)/4"}, True),
+        ({"expression": "(12 + 8) / 4"}, True),
+        ({"expression": "5"}, True),
+        ({"expression": "(12+8)/5"}, False),
+    ],
+)
+def test_calculator_args_whitespace_and_value_equivalence(actual, expected_args_correct):
+    case = {
+        "required_facts": [["5"]],
+        "expected_tool": "calculator",
+        "expected_args": {"expression": "(12+8)/4"},
+    }
+    calls = [{"name": "calculator", "arguments": actual}]
+    result = score_rules(case, "(12 + 8) / 4 = 5", calls)
+    assert result.args_correct is expected_args_correct
+    assert result.passed is expected_args_correct
+
+
 def test_empty_answer_fails():
     case = {
         "required_facts": [["Tokyo"]],

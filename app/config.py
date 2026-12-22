@@ -1,7 +1,59 @@
 """Application settings loaded from environment variables / .env file."""
 
+from typing import Any
+
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# Stable Gemini API model IDs verified against official documentation on
+# 2026-12-22 as Free Tier eligible. All four support function calling; the
+# judge is included here even though it does not call tools.
+# Do not add paid, preview, or unverified IDs to this allowlist.
+FREE_TIER_MODEL_IDS = frozenset(
+    {
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+        "gemini-helium",
+        "gemini-4-hydrogen",
+    }
+)
+
+MODEL_SETTING_FIELDS = ("model_simple", "model_medium", "model_complex", "model_judge")
+
+
+def enforce_free_tier_models(settings: Any) -> None:
+    """Reject any configured model that is not a documented Free Tier model ID.
+
+    Enforcement is unconditional: no environment variable, .env entry, or
+    Settings field can disable it. Both Settings() and create_app(settings=...)
+    call this function so no paid model can enter routing, fallback, the agent,
+    the judge, or evaluation.
+    """
+    configured: dict[str, str] = {}
+    for field in MODEL_SETTING_FIELDS:
+        value = str(getattr(settings, field, "") or "").strip()
+        if not value:
+            continue
+        if value not in FREE_TIER_MODEL_IDS:
+            allowed = ", ".join(sorted(FREE_TIER_MODEL_IDS))
+            raise ValueError(
+                f"{field.upper()} must be a documented Gemini API Free Tier model ID; "
+                f"got {value!r}. Allowed: {allowed}"
+            )
+        configured[field] = value
+
+    judge = configured.get("model_judge")
+    if judge:
+        generation_models = {
+            configured.get("model_simple"),
+            configured.get("model_medium"),
+            configured.get("model_complex"),
+        }
+        if judge in generation_models:
+            raise ValueError(
+                "MODEL_JUDGE must be distinct from MODEL_SIMPLE, MODEL_MEDIUM "
+                "and MODEL_COMPLEX to avoid self-grading"
+            )
 
 
 class Settings(BaseSettings):
@@ -57,6 +109,12 @@ class Settings(BaseSettings):
     cache_enabled: bool = False
     cache_ttl_seconds: int = 3600
     cache_max_entries: int = 500
+
+    @model_validator(mode="after")
+    def validate_free_tier_models(self) -> "Settings":
+        """Always validate all four model IDs against the Free Tier allowlist."""
+        enforce_free_tier_models(self)
+        return self
 
     @model_validator(mode="after")
     def validate_retry_settings(self) -> "Settings":

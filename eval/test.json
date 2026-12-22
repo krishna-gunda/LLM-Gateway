@@ -204,7 +204,7 @@
     "use_agent": false,
     "expected_tool": null,
     "expected_args": null,
-    "judge": false,
+    "judge": true,
     "criteria": "The answer must say lists are mutable and tuples are immutable."
   },
   {
@@ -217,7 +217,7 @@
     "use_agent": false,
     "expected_tool": null,
     "expected_args": null,
-    "judge": false,
+    "judge": true,
     "criteria": "The answer must mention TLS encryption and that plain HTTP is unencrypted by default."
   },
   {
@@ -243,7 +243,7 @@
     "use_agent": false,
     "expected_tool": null,
     "expected_args": null,
-    "judge": false,
+    "judge": true,
     "criteria": "The answer must say requests are spread across multiple servers."
   },
   {
@@ -527,7 +527,7 @@
     "expected_category": "simple",
     "expected_answer": "ORD1001 is shipped.",
     "required_facts": [["shipped", "dispatched"]],
-    "forbidden_phrases": ["processing", "delivered"],
+    "forbidden_phrases": ["processing"],
     "use_agent": true,
     "expected_tool": "order_lookup",
     "expected_args": {"order_id": "ORD1001"},

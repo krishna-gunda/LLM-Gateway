@@ -26,6 +26,11 @@ RESULTS_DIR = EVAL_DIR / "results"
 TEST_DATASET = EVAL_DIR / "test.json"
 TEST_HASH_FILE = EVAL_DIR / "test.sha256"
 CLASSIFIER_FILE = PROJECT_ROOT / "app" / "core" / "classifier.py"
+SCORING_FILES = [
+    PROJECT_ROOT / "app" / "evaluation" / "rules.py",
+    PROJECT_ROOT / "app" / "evaluation" / "scoring.py",
+    PROJECT_ROOT / "app" / "evaluation" / "judge.py",
+]
 
 VALID_STRATEGIES = ("auto", "cheap", "strong")
 CATEGORY_ORDER = ("simple", "medium", "complex", "agent")
@@ -48,6 +53,19 @@ def sha256_file(path: str | Path, *, required: bool = True) -> str:
             raise ValueError(f"Cannot read {file_path}: {type(exc).__name__}") from None
         return ""
     return hashlib.sha256(data).hexdigest()
+
+
+def sha256_files(paths: list[str | Path]) -> str:
+    """Hash files in order (bytes concatenated) for a stable combined fingerprint."""
+    digest = hashlib.sha256()
+    for path in paths:
+        file_path = Path(path)
+        try:
+            data = file_path.read_bytes()
+        except OSError as exc:
+            raise ValueError(f"Cannot read {file_path}: {type(exc).__name__}") from None
+        digest.update(data)
+    return digest.hexdigest()
 
 
 def display_path(path: str | Path) -> str:
@@ -193,6 +211,7 @@ def make_meta(
     allow_changed_dataset: bool,
     classifier_sha256: str,
     prices_sha256: str,
+    scoring_sha256: str = "",
     started_at: str | None = None,
     commit: str | None = None,
 ) -> dict[str, Any]:
@@ -214,6 +233,7 @@ def make_meta(
         "python_version": platform.python_version(),
         "classifier_sha256": str(classifier_sha256),
         "prices_sha256": str(prices_sha256),
+        "scoring_sha256": str(scoring_sha256),
     }
 
 

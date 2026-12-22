@@ -161,10 +161,12 @@ Phase 6 settings are in `.env.example`: `DATABASE_URL`, `PRICES_PATH`, `STORE_TE
 ## Run the server
 
 ```powershell
-uvicorn app.main:create_app --factory --reload
+uvicorn app.main:create_app --factory
 ```
 
 Open the docs page at: http://127.0.0.1:8000/docs
+
+Start the server **without `--reload`** for evaluation runs: an auto-restart mid-run interrupts in-flight cases and breaks run continuity.
 
 ## Run tests (offline)
 
@@ -174,8 +176,9 @@ python -m pytest -v
 
 ## Reliability (Phase 4)
 
-- **Retried (same model, with backoff):** timeout, rate limit (429), server errors (5xx), and connection/transport errors. Wait time grows exponentially (`BACKOFF_BASE_SECONDS * 2**retry_index`, capped by `BACKOFF_MAX_SECONDS`).
+- **Retried (same model, with backoff):** timeout, server errors (5xx), and connection/transport errors. Wait time grows exponentially (`BACKOFF_BASE_SECONDS * 2**retry_index`, capped by `BACKOFF_MAX_SECONDS`).
 - **Not retried / special handling:**
+  - Provider rate limit or quota (429): **stop immediately** (no same-model retry, no fallback). Gemini Free Tier uses 429 for both per-minute limits and daily quota exhaustion and does not reliably distinguish them, so retrying or falling back could turn quota exhaustion into paid usage. The gateway returns HTTP 429; the evaluation runner pauses `EVAL_RATE_LIMIT_PAUSE_SECONDS` (default `60`), retries the same case up to 3 times, and then stops the run without saving an `ERROR` row for that case, printing `rate or daily quota exhausted; resume later with the same command`.
   - Authentication or bad request: stop immediately (no retry, no fallback).
   - Model not found: no retry on that model; try fallback.
   - Empty/blocked response: never retried on the same model; move to fallback.
@@ -196,7 +199,7 @@ Manual live agent demo (real Gemini calls, you run it):
 
 ```powershell
 .\.venv\Scripts\python .\scripts\seed_orders.py
-uvicorn app.main:create_app --factory --reload
+uvicorn app.main:create_app --factory
 # in another terminal:
 .\.venv\Scripts\python .\scripts\try_agent.py
 ```
@@ -213,15 +216,15 @@ Phase 7a adds offline building blocks only: datasets, a loader, rule scoring, a 
 
 Freeze rule: use `dev.json` to tune router rules; `test.json` is frozen. Its SHA-256 is in `eval/test.sha256`, and `verify_dataset_hash(path)` returns `False` after any change. Do not tune on the frozen set.
 
-Scoring flow, in plain language: rules run first and decide required facts, forbidden phrases and tool/arguments. If any rule fails, the case is `FAIL` and the judge is **not** called. If rules pass and `judge=false`, the case is `PASS`. If rules pass and `judge=true`, the judge verdict decides. A failed gateway call is `ERROR`, not a quality failure. A human status, when set, always wins.
+Scoring flow, in plain language: rules run first and decide required facts, forbidden phrases and tool/arguments. Wrong tool, wrong arguments and forbidden phrases are hard `FAIL`s and the judge is **not** called. For `judge=false` cases, missing required facts are also `FAIL`. For `judge=true` cases, missing required facts are passed to the judge as a checklist instead of auto-failing; the judge verdict decides. A failed gateway call is `ERROR`, not a quality failure. A human status, when set, always wins.
 
-The judge is not trusted blindly: the answer is placed in `<answer>` tags marked as untrusted data, instructions inside it are ignored, only `MODEL_JUDGE` is used for one attempt, output must be validated JSON, and inconsistent or provider-error results become `NEEDS_REVIEW`. All evaluation tests are offline with a fake provider; no live API calls or keys are needed.
+The judge is not trusted blindly: the answer is placed in `<answer>` tags marked as untrusted data, instructions inside it are ignored, only `MODEL_JUDGE` is used (no fallback model), retryable non-rate-limit provider errors are retried at most twice, output must be validated JSON, and inconsistent or provider-error results become `NEEDS_REVIEW`. All evaluation tests are offline with a fake provider; no live API calls or keys are needed.
 
 ## Running the evaluation (Phase 7b)
 
 Phase 7b adds five commands under `eval/`. The runner calls a **running** gateway over HTTP; the judge runs inside the runner process using the same `.env` and SQLite database. `eval/test.json` and the classifier are not modified by this phase. Only `eval/results/*.meta.json` is tracked; generated CSV/Markdown files in `eval/results/` are ignored, with a `.gitkeep` holding the folder.
 
-Required `.env` values: `GATEWAY_API_KEY`, `GEMINI_API_KEY`, `MODEL_SIMPLE`, `MODEL_MEDIUM`, `MODEL_COMPLEX`, `MODEL_JUDGE`, `DATABASE_URL` and `PRICES_PATH`. Optional: `EVAL_PACE_SECONDS` (default `4`) and `EVAL_COOLDOWN_SECONDS` (default `30`). The runner never prints keys.
+Required `.env` values: `GATEWAY_API_KEY`, `GEMINI_API_KEY`, `MODEL_SIMPLE`, `MODEL_MEDIUM`, `MODEL_COMPLEX`, `MODEL_JUDGE`, `DATABASE_URL` and `PRICES_PATH`. Optional: `EVAL_PACE_SECONDS` (default `4`), `EVAL_COOLDOWN_SECONDS` (default `30`) and `EVAL_RATE_LIMIT_PAUSE_SECONDS` (default `60`). The runner never prints keys.
 
 Exact PowerShell sequence (run from the project root):
 
@@ -246,15 +249,17 @@ Exact PowerShell sequence (run from the project root):
 .\.venv\Scripts\python -m eval.review set --run phase7b-auto --case T014 --status PASS --note "reviewed by hand"
 ```
 
-`freeze_test_set.py` validates `eval/test.json`, prints the 15/15/10/10 counts and rewrites `eval/test.sha256`; it refuses to write on failure. The runner refuses a changed `eval/test.json` unless `--allow-changed-dataset` is used. It resumes by skipping saved cases, calls `/health` before the first case, retries once after a cooldown on timeout/429/5xx, marks infra failures as `ERROR`, aborts on 401, and does not mark an interrupted run complete.
+`freeze_test_set.py` validates `eval/test.json`, prints the 15/15/10/10 counts and rewrites `eval/test.sha256`; it refuses to write on failure. The runner refuses a changed `eval/test.json` unless `--allow-changed-dataset` is used. It resumes by skipping saved cases, calls `/health` before the first case, and aborts on 401. On HTTP 429 from the gateway it pauses `EVAL_RATE_LIMIT_PAUSE_SECONDS` and retries the same case up to 3 times, then stops without saving an `ERROR` row for that case. Other 5xx or transport errors retry once after a cooldown and then save `ERROR`; 3 consecutive connection errors stop the run without saving ERROR rows for those cases. `--retry-errors` re-attempts saved `ERROR` cases. A run is only marked complete when all selected cases have results and none is `ERROR`.
 
 ### What the report numbers mean, in plain language
 
 - **PASS / FAIL / NEEDS_REVIEW / ERROR**: quality pass, quality fail, needs a human decision, or infrastructure problem. `ERROR` is excluded from the pass-rate denominator. A human status always overrides the automatic one; the report says how many cases were overridden.
 - **Pass rate and Wilson 95% interval**: `PASS / (total - ERROR)` and an uncertainty range. The **optimistic bound** assumes every `NEEDS_REVIEW` would become `PASS`.
 - **By-category and agent accuracy**: pass rate per difficulty category, and how often agent runs chose the expected tool and arguments.
-- **Latency**: average, min, max, P50 and P95 of non-cache `/chat` requests. P50/P95 use nearest-rank.
-- **Tokens and estimated cost**: answer calls and judge calls are listed separately, then totalled. Costs come from flat per-token prices in `prices.json`; if a model price is missing the report shows `N/A` for that cost and everything derived from it, never a partial total.
+- **Latency**: average, min, max, P50 and P95 of non-cache `/chat` requests linked via `eval_results.request_id`. P50/P95 use nearest-rank. Unlinked requests (retried or failed attempts with no saved case result) are reported separately and excluded from these totals.
+- **Tokens and estimated cost**: answer calls and judge calls are listed separately, then totalled. Costs come from flat per-token prices in `prices.json`; if a model price is missing the report shows `N/A` for that cost and everything derived from it, never a partial total. `prices.json` has a `notional` boolean; the report header prints `Prices in prices.json are NOTIONAL paid-tier list prices for comparison only if the file says so, otherwise zero` and the flag value. When the `strong` baseline cost is `0` or any price is missing, cost reduction and all derived comparisons print `N/A` (never a division by zero).
+- **Config and completeness guards**: the report refuses runs with mismatched dataset/classifier/prices/scoring hashes (`rules.py`, `scoring.py`, `judge.py`) unless `--allow-config-mismatch`, and refuses incomplete runs or runs containing `ERROR` cases unless `--allow-incomplete`.
+- **Judge-call ceiling**: at most 13 `judge()` calls per 50-case run (three more than Phase 7b's 10-case ceiling); each may retry twice, for up to 39 provider attempts total (26 additional attempts).
 - **Auto routing**: which model actually answered, fallback/retry counts, and router accuracy (human `expected_category` versus `router_category`) with a 3×3 confusion table. Classifier rules were tuned on `dev.json`, so that number is not an estimate; the `test.json` figure is the held-out result.
 - **Paired counts and cost comparison**: on the same cases, how often two strategies both pass or one alone passes; cost reduction uses `strong` as the baseline. The report prints this fixed caution: `n is small, intervals overlap, costs are estimates from flat per-token prices, results come from one run.`
 

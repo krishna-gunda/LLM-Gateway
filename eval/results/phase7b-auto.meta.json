@@ -1,0 +1,19 @@
+{
+  "MODEL_COMPLEX": "gemini-helium",
+  "MODEL_JUDGE": "gemini-4-hydrogen",
+  "MODEL_MEDIUM": "gemini-3.8-flash",
+  "MODEL_SIMPLE": "gemini-3.5-flash-lite",
+  "allow_changed_dataset": false,
+  "classifier_sha256": "540420a8a868791161d32a7ef6219c4b3baa73c719e05f0bb2ed937ced468536",
+  "cooldown_seconds": 30.0,
+  "dataset_path": "eval/test.json",
+  "dataset_sha256": "d8845bc8d8779a589b1f755140c11fff9b0ea6959d2ed9367fb2066c452e366a",
+  "finished_at": "2026-12-22T09:33:13.845+00:00",
+  "git_commit": "4dee69afee26bdff1a99877989f781b7337a8992",
+  "pace_seconds": 4.0,
+  "prices_sha256": "f440201dae38c1f78484b92511b9143899d466c95aa31051bc7e8d5319244d87",
+  "python_version": "3.13.14",
+  "run_id": "phase7b-auto",
+  "started_at": "2026-12-22T08:07:05.115+00:00",
+  "strategy": "auto"
+}

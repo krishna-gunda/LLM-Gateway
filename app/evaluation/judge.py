@@ -86,16 +86,32 @@ def _needs_review(reason: str, *, valid: bool = False) -> JudgeResult:
     return JudgeResult(0.0, "NEEDS_REVIEW", reason, [], [], valid)
 
 
+def _required_facts_text(case: Any) -> str:
+    facts = _value(case, "required_facts", []) or []
+    if not facts:
+        return "(none)"
+    lines = []
+    for group in facts:
+        if isinstance(group, (list, tuple)):
+            options = [str(item) for item in group if str(item).strip()]
+            lines.append("- " + " | ".join(options))
+        else:
+            lines.append(f"- {group}")
+    return "\n".join(lines) if lines else "(none)"
+
+
 def _build_messages(case: Any, answer: str) -> list[dict[str, str]]:
     truncated = (answer or "")[:MAX_JUDGE_ANSWER_CHARS]
     user_block = (
         "<question>\n{question}\n</question>\n"
         "<expected_answer>\n{expected}\n</expected_answer>\n"
+        "<required_facts_checklist>\n{facts}\n</required_facts_checklist>\n"
         "<criteria>\n{criteria}\n</criteria>\n"
         "<answer>\n{answer}\n</answer>"
     ).format(
         question=_value(case, "question", "") or "",
         expected=_value(case, "expected_answer", "") or "",
+        facts=_required_facts_text(case),
         criteria=_value(case, "criteria", "") or "",
         answer=truncated,
     )
@@ -164,25 +180,27 @@ def judge(
     eval_run_id: str | None = None,
     now: Callable[[], str] = _now_iso,
 ) -> JudgeResult:
-    """Grade one answer with a single MODEL_JUDGE call through fallback.run.
+    """Grade one answer with MODEL_JUDGE through fallback.run.
 
+    Retries only retryable non-RateLimit provider errors (max 2 retries). Rate
+    limits/auth/model/bad-request/unknown errors are not retried by fallback.
     Provider failures are quality-neutral: they become NEEDS_REVIEW, never FAIL.
     """
     price_map = prices if prices is not None else load_prices(settings.prices_path)
     model = (settings.model_judge or "").strip()
     messages = _build_messages(case, answer)
-    # One attempt only: retries and a fallback model would both be wrong here.
-    single_settings = settings.model_copy(update={"max_retries": 0})
+    # Judge uses only MODEL_JUDGE (no fallback model). Retry transient non-rate-limit errors.
+    judge_settings = settings.model_copy(update={"max_retries": 2})
 
-    def _single_call(model_name: str, payload: Any) -> Any:
+    def _judge_call(model_name: str, payload: Any) -> Any:
         return call(model_name, payload)
 
     try:
         outcome = run_with_fallback(
-            call=_single_call,
+            call=_judge_call,
             models=[model],
             messages=messages,
-            settings=single_settings,
+            settings=judge_settings,
             request_id=request_id,
         )
     except Exception as exc:

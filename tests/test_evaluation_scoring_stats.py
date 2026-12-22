@@ -11,8 +11,8 @@ from app.evaluation.scoring import apply_human_override, final_status, needs_jud
 from app.evaluation.stats import nearest_rank, pass_rate, wilson_interval
 
 
-def _rules(passed: bool = True):
-    return SimpleNamespace(passed=passed)
+def _rules(passed: bool = True, **hard_failures):
+    return SimpleNamespace(passed=passed, **hard_failures)
 
 
 def _case(judge: bool = False):
@@ -29,7 +29,10 @@ def _case(judge: bool = False):
         (True, True, False, None, "NEEDS_REVIEW"),
         (True, True, False, SimpleNamespace(verdict="ERROR"), "NEEDS_REVIEW"),
         (False, False, False, SimpleNamespace(verdict="PASS"), "FAIL"),
-        (True, False, False, SimpleNamespace(verdict="PASS"), "FAIL"),
+        # Phase 7c policy: for judge=true cases, missing required facts go to the judge.
+        (True, False, False, SimpleNamespace(verdict="PASS"), "PASS"),
+        (True, False, False, SimpleNamespace(verdict="FAIL"), "FAIL"),
+        (True, False, False, None, "NEEDS_REVIEW"),
         (True, True, True, SimpleNamespace(verdict="PASS"), "ERROR"),
         (False, False, True, None, "ERROR"),
     ],
@@ -38,7 +41,21 @@ def test_final_status_branch_table(judge, rules_pass, infra, judge_result, expec
     assert final_status(_case(judge), _rules(rules_pass), judge_result, infra_error=infra) == expected
 
 
-def test_judge_is_not_needed_when_rules_fail():
+@pytest.mark.parametrize(
+    "hard_failure",
+    [
+        {"forbidden_found": ["delivered"]},
+        {"tool_correct": False},
+        {"args_correct": False},
+    ],
+)
+def test_hard_rule_failures_still_bypass_judge(hard_failure):
+    case, rules = _case(judge=True), _rules(passed=False, **hard_failure)
+    assert needs_judge(case, rules) is False
+    assert final_status(case, rules, SimpleNamespace(verdict="PASS")) == "FAIL"
+
+
+def test_judge_policy_allows_fact_miss_but_not_hard_failures():
     case = _case(judge=True)
     failed_rules = _rules(passed=False)
     called = []
@@ -48,11 +65,15 @@ def test_judge_is_not_needed_when_rules_fail():
             called.append(True)
 
     maybe_judge()
-    assert called == []
-    assert needs_judge(case, failed_rules) is False
+    assert called == [True]
+    assert needs_judge(case, failed_rules) is True
+    assert needs_judge(case, _rules(passed=False, forbidden_found=["x"])) is False
+    assert needs_judge(case, _rules(passed=False, tool_correct=False)) is False
+    assert needs_judge(case, _rules(passed=False, args_correct=False)) is False
     assert needs_judge(case, _rules(True)) is True
     assert needs_judge(case, _rules(True), infra_error=True) is False
     assert needs_judge(_case(False), _rules(True)) is False
+    assert needs_judge(_case(False), _rules(passed=False)) is False
 
 
 @pytest.mark.parametrize(

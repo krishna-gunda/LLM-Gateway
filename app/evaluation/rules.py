@@ -80,6 +80,22 @@ def _tool_items(tool_calls: Any) -> list[tuple[str, dict[str, Any]]]:
     return items
 
 
+def _normalize_calc_expression(expression: str) -> str:
+    return "".join(str(expression).split())
+
+
+def _calc_values_equal(expected: str, actual: str) -> bool:
+    # Safe numeric equivalence check using the existing safe calculator.
+    from app.agent.tools import calculator
+
+    try:
+        expected_value = calculator(expected)["result"]
+        actual_value = calculator(actual)["result"]
+    except Exception:
+        return False
+    return expected_value == actual_value
+
+
 def _args_match(expected: dict[str, Any], actual: dict[str, Any]) -> bool:
     for key, wanted in expected.items():
         if key not in actual:
@@ -87,9 +103,16 @@ def _args_match(expected: dict[str, Any], actual: dict[str, Any]) -> bool:
         got = actual[key]
         if isinstance(wanted, str) and isinstance(got, str):
             is_order_id = key.casefold() == "order_id" or wanted.upper().startswith("ORD")
+            is_calc_expression = key.casefold() == "expression"
             if is_order_id:
                 if wanted.casefold() != got.casefold():
                     return False
+            elif is_calc_expression:
+                if _normalize_calc_expression(wanted) == _normalize_calc_expression(got):
+                    continue
+                if _calc_values_equal(wanted, got):
+                    continue
+                return False
             elif wanted != got:
                 return False
         elif wanted != got:

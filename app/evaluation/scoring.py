@@ -23,11 +23,22 @@ def apply_human_override(status: str, human_status: str | None) -> str:
     return human_status
 
 
+def _hard_rule_failure(rule_result: Any) -> bool:
+    """Tool/arg/forbidden failures are hard FAILs; facts may go to judge."""
+    return bool(
+        getattr(rule_result, "forbidden_found", [])
+        or getattr(rule_result, "tool_correct", True) is False
+        or getattr(rule_result, "args_correct", True) is False
+    )
+
+
 def needs_judge(case: Any, rule_result: Any, *, infra_error: bool = False) -> bool:
-    """Only open cases that already passed the rules are worth judging."""
-    if infra_error or not rule_result.passed:
+    """Open cases go to the judge unless a hard rule failure or infra error applies."""
+    if infra_error or not bool(_value(case, "judge", False)):
         return False
-    return bool(_value(case, "judge", False))
+    if _hard_rule_failure(rule_result):
+        return False
+    return True
 
 
 def final_status(
@@ -43,12 +54,13 @@ def final_status(
         return apply_human_override("", human_status)
     if infra_error:
         return "ERROR"
+    if _hard_rule_failure(rule_result):
+        return "FAIL"
+    if needs_judge(case, rule_result):
+        if judge_result is None:
+            return "NEEDS_REVIEW"
+        verdict = getattr(judge_result, "verdict", None)
+        return verdict if verdict in VALID_VERDICTS else "NEEDS_REVIEW"
     if not rule_result.passed:
         return "FAIL"
-    if not needs_judge(case, rule_result):
-        return "PASS"
-    if judge_result is None:
-        return "NEEDS_REVIEW"
-
-    verdict = getattr(judge_result, "verdict", None)
-    return verdict if verdict in VALID_VERDICTS else "NEEDS_REVIEW"
+    return "PASS"

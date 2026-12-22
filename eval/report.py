@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -17,11 +18,13 @@ from app.monitoring.cost import estimate_call_cost, load_prices
 
 from eval._common import (
     RESULTS_DIR,
+    SCORING_FILES,
     Emit,
     create_repository,
     get_eval_run,
     load_meta,
     resolve_price_file,
+    sha256_files,
 )
 
 CAUTION = (
@@ -182,6 +185,17 @@ def _combined_cost(answer: CostBlock, judge: CostBlock) -> CostBlock:
     )
 
 
+def _notional_flag(settings: Any, prices: dict[str, Any] | None) -> bool:
+    """Read the top-level `notional` boolean from prices.json (not a model price)."""
+    if prices is not None:
+        return bool(prices.get("notional", False))
+    try:
+        data = json.loads(resolve_price_file(settings).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return bool(data.get("notional", False)) if isinstance(data, dict) else False
+
+
 def _collect_run(
     *,
     run_id: str,
@@ -190,13 +204,26 @@ def _collect_run(
     prices: dict[str, Any],
 ) -> dict[str, Any]:
     results = repository.results_for_run(run_id)
-    requests = repository.history(limit=100_000, eval_run_id=run_id)
-    calls: list[dict[str, Any]] = []
-    for request in requests:
-        detail = repository.get_request(str(request["request_id"]))
-        calls.extend(detail["llm_calls"] if detail else [])
+    all_requests = repository.history(limit=100_000, eval_run_id=run_id)
+    linked_ids = {str(row["request_id"]) for row in results if row.get("request_id")}
+    requests = [row for row in all_requests if str(row["request_id"]) in linked_ids]
+    unlinked_requests = [row for row in all_requests if str(row["request_id"]) not in linked_ids]
+
+    def _calls_for(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        collected: list[dict[str, Any]] = []
+        for request in rows:
+            detail = repository.get_request(str(request["request_id"]))
+            collected.extend(detail["llm_calls"] if detail else [])
+        return collected
+
+    calls = _calls_for(requests)
+    unlinked_calls = _calls_for(unlinked_requests)
     answer = _cost_block(calls, prices, judge=False)
     judge = _cost_block(calls, prices, judge=True)
+    unlinked_cost = _combined_cost(
+        _cost_block(unlinked_calls, prices, judge=False),
+        _cost_block(unlinked_calls, prices, judge=True),
+    )
     db_run = get_eval_run(repository, run_id)
     strategy = str(meta.get("strategy") if meta else (db_run or {}).get("strategy") or UNKNOWN)
     return {
@@ -205,6 +232,7 @@ def _collect_run(
         "db_run": db_run,
         "results": results,
         "requests": requests,
+        "unlinked_requests": unlinked_requests,
         "calls": calls,
         "strategy": strategy,
         "summary": _summary(results),
@@ -214,6 +242,7 @@ def _collect_run(
         "answer_cost": answer,
         "judge_cost": judge,
         "total_cost": _combined_cost(answer, judge),
+        "unlinked_cost": unlinked_cost,
     }
 
 
@@ -242,8 +271,10 @@ def _cost_comparison(routed: dict[str, Any] | None, baseline: dict[str, Any] | N
         return "N/A (missing prices)"
     routed_cost = routed["total_cost"].cost
     baseline_cost = baseline["total_cost"].cost
-    if routed_cost is None or baseline_cost is None or baseline_cost <= 0:
+    if routed_cost is None or baseline_cost is None:
         return "N/A (missing prices)"
+    if baseline_cost <= 0:
+        return "N/A (zero baseline cost)"
     reduction = (baseline_cost - routed_cost) / baseline_cost * 100.0
     return f"{reduction:.1f}%"
 
@@ -316,9 +347,24 @@ def _build(
 
     classifier_hashes = {str(meta["classifier_sha256"]) for meta in metas.values() if meta and meta.get("classifier_sha256")}
     price_hashes = {str(meta["prices_sha256"]) for meta in metas.values() if meta and meta.get("prices_sha256")}
-    config_mismatch = len(classifier_hashes) > 1 or len(price_hashes) > 1
+    scoring_hashes = {str(meta["scoring_sha256"]) for meta in metas.values() if meta and meta.get("scoring_sha256")}
+    current_scoring_hash = sha256_files(SCORING_FILES)
+    missing_scoring_hash = any(
+        meta is None or not meta.get("scoring_sha256")
+        for meta in metas.values()
+    )
+    config_mismatch = (
+        len(classifier_hashes) > 1
+        or len(price_hashes) > 1
+        or len(scoring_hashes) > 1
+        or missing_scoring_hash
+        or bool(scoring_hashes and scoring_hashes != {current_scoring_hash})
+    )
     if config_mismatch and not allow_config_mismatch:
-        raise ValueError("runs used different classifier.py or prices.json hashes; use --allow-config-mismatch")
+        raise ValueError(
+            "runs used different classifier.py, prices.json or scoring hashes "
+            "(rules.py, scoring.py, judge.py); use --allow-config-mismatch"
+        )
 
     runs = [
         _collect_run(run_id=run_id, repository=repository, meta=metas[run_id], prices=price_map)
@@ -330,6 +376,7 @@ def _build(
         if run["db_run"] is None
         or run["db_run"].get("completed_at") is None
         or len(run["results"]) < int((run["db_run"] or {}).get("planned_cases", 0))
+        or any(row["final_status"] == "ERROR" for row in run["results"])
     ]
     if incomplete and not allow_incomplete:
         raise ValueError(f"incomplete runs: {', '.join(incomplete)}; use --allow-incomplete")
@@ -362,6 +409,11 @@ def _build(
     commits = sorted({str(run["meta"].get("git_commit") or UNKNOWN) for run in runs})
     lines.append(f"Git commit: {', '.join(commits)}")
     lines.append(f"Caution: {CAUTION}")
+    lines.append(
+        "Prices in prices.json are NOTIONAL paid-tier list prices for comparison only "
+        "if the file says so, otherwise zero"
+    )
+    lines.append(f"Prices notional: {_notional_flag(settings, prices)}")
     for warning in warnings:
         lines.append(f"WARNING: {warning}")
     lines.append("")
@@ -431,6 +483,13 @@ def _build(
         rendered = [ UNKNOWN if value is None else f"{float(value):.1f}" for value in values ]
         lines.append(
             f"| {run['run_id']} | {latency['n']} | " + " | ".join(rendered) + " |"
+        )
+    lines.append("")
+    for run in runs:
+        unlinked = run["unlinked_requests"]
+        lines.append(
+            f"Retried or failed attempts ({run['run_id']}): {len(unlinked)} requests, "
+            f"cost {run['unlinked_cost'].text}"
         )
     lines.append("")
 
@@ -523,6 +582,8 @@ def _build(
             pass_diff = "N/A (run missing)"
         elif candidate["total_cost"].cost is None or strong["total_cost"].cost is None:
             pass_diff = "N/A (missing prices)"
+        elif cost_reduction.startswith("N/A"):
+            pass_diff = "N/A (cost comparison unavailable)"
         else:
             candidate_rate = candidate["summary"]["rate"]
             strong_rate = strong["summary"]["rate"]
