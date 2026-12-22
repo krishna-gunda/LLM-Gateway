@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from app.config import Settings
 from app.core.fallback import run as run_with_fallback
-from app.core.providers import ModelNotFoundError, ProviderResult
+from app.core.providers import ModelNotFoundError
 from app.database.repository import Repository
 from app.monitoring.cost import PriceMap, estimate_call_cost, load_prices
 

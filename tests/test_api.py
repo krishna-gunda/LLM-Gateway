@@ -648,3 +648,22 @@ def test_chat_use_agent_422_for_bad_body() -> None:
     client = make_client(provider=FakeAgentProvider([]))
     response = client.post("/chat", headers=auth_headers(), json={"question": "", "use_agent": True})
     assert response.status_code == 422
+
+
+def test_chat_oversized_raw_body_returns_413_before_json_parse() -> None:
+    client = make_client(provider=FakeProvider())
+    # Invalid JSON larger than MAX_REQUEST_BODY_BYTES (32 KiB) must still return 413, not 400.
+    oversized = b'{"question": "' + (b"x" * 40_000)
+    response = client.post(
+        "/chat",
+        headers={**auth_headers(), "Content-Type": "application/json"},
+        content=oversized,
+    )
+    assert response.status_code == 413
+    assert response.json()["detail"] == "Request body too large"
+
+
+def test_chat_normal_body_within_limit_succeeds() -> None:
+    client = make_client(provider=FakeProvider())
+    response = client.post("/chat", headers=auth_headers(), json=valid_body(question="x" * 4000))
+    assert response.status_code == 200

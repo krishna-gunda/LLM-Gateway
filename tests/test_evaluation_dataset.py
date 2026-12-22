@@ -104,6 +104,20 @@ def test_dataset_hash_verifies_until_a_copy_changes(tmp_path):
     assert verify_dataset_hash(copy) is False
 
 
+def test_dataset_hash_is_crlf_independent(tmp_path):
+    original_lf = TEST_DATASET.read_bytes().replace(b"\r\n", b"\n")
+    expected_hash = hashlib.sha256(original_lf).hexdigest()
+    (tmp_path / "test.sha256").write_text(expected_hash + "\n", encoding="utf-8")
+
+    lf_copy = tmp_path / "test.json"
+    lf_copy.write_bytes(original_lf)
+    assert verify_dataset_hash(lf_copy) is True
+
+    crlf_copy = tmp_path / "test.json"
+    crlf_copy.write_bytes(original_lf.replace(b"\n", b"\r\n"))
+    assert verify_dataset_hash(crlf_copy) is True
+
+
 def test_missing_hash_file_returns_false(tmp_path):
     path = tmp_path / "test.json"
     path.write_text("[]", encoding="utf-8")

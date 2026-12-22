@@ -140,7 +140,8 @@ def verify_dataset_hash(path: str | Path) -> bool:
     hash_path = file_path.with_suffix(".sha256")
     try:
         expected = hash_path.read_text(encoding="utf-8").strip()
-        actual = hashlib.sha256(file_path.read_bytes()).hexdigest()
+        normalized = file_path.read_bytes().replace(b"\r\n", b"\n")
+        actual = hashlib.sha256(normalized).hexdigest()
     except (OSError, UnicodeError):
         return False
     return bool(expected) and expected == actual

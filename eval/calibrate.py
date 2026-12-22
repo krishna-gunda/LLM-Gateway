@@ -8,7 +8,7 @@ import random
 import sys
 from collections import Counter
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Sequence
 
 from app.evaluation.dataset import load_dataset
 

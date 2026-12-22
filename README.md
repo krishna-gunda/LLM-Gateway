@@ -1,11 +1,11 @@
-# SmartLLM Gateway (Phase 6)
+# SmartLLM Gateway
 
 This is a small learning project. It is a FastAPI gateway that routes a question to a configured Gemini model, retries/falls back on provider failures, runs a small tool-using agent, and now saves safe request data to SQLite for cost and reliability queries.
 
 - `GET /health` returns a simple status.
 - `POST /chat` checks `X-API-Key`, applies a rate limit, validates the body, routes the question, calls Gemini, and returns the answer.
 - `GET /requests` and `GET /requests/{request_id}` use the same `X-API-Key` and show saved request history and detail.
-- No dashboard and no evaluation harness yet.
+- A Phase 7 evaluation harness and a read-only Streamlit dashboard for request, model, evaluation, and reliability analytics.
 
 ## How one request flows through the database
 
@@ -180,7 +180,7 @@ python -m pytest -v
 - **Not retried / special handling:**
   - Provider rate limit or quota (429): **stop immediately** (no same-model retry, no fallback). Gemini Free Tier uses 429 for both per-minute limits and daily quota exhaustion and does not reliably distinguish them, so retrying or falling back could turn quota exhaustion into paid usage. The gateway returns HTTP 429; the evaluation runner pauses `EVAL_RATE_LIMIT_PAUSE_SECONDS` (default `60`), retries the same case up to 3 times, and then stops the run without saving an `ERROR` row for that case, printing `rate or daily quota exhausted; resume later with the same command`.
   - Authentication or bad request: stop immediately (no retry, no fallback).
-  - Model not found: no retry on that model; try fallback.
+  - Model not found: stop immediately (no retry, no fallback), so a misconfigured model ID is reported instead of being masked.
   - Empty/blocked response: never retried on the same model; move to fallback.
   - Unknown provider error: stop (no retry, no fallback).
 - **Limits:** max `MAX_RETRIES` per model, hard cap `2*(MAX_RETRIES+1)` total attempts, and `TOTAL_DEADLINE_SECONDS`.
@@ -206,7 +206,7 @@ uvicorn app.main:create_app --factory
 
 ## Evaluation (Phase 7a building blocks)
 
-Phase 7a adds offline building blocks only: datasets, a loader, rule scoring, a judge, status combining, statistics and two eval tables. Phase 7b adds the runner, report, calibration and review commands below. There is still **no dashboard** (Phase 8).
+Phase 7a adds offline building blocks only: datasets, a loader, rule scoring, a judge, status combining, statistics and two eval tables. Phase 7b adds the runner, report, calibration and review commands below. Phase 8 adds the read-only dashboard documented below.
 
 `eval/dev.json` has 20 cases. `eval/test.json` has 50 cases: 15 `simple`, 15 `medium`, 10 `complex` and 10 `agent`. Each case is a JSON object with:
 
@@ -267,6 +267,29 @@ Exact PowerShell sequence (run from the project root):
 
 It cannot prove that routing is generally better, that differences are statistically significant, or that quality was preserved. It uses 50 synthetic cases, flat price estimates, one run per strategy and a small calibration sample. `30 labels is a rough check, not proof of accuracy.` The judge can be wrong, especially when `MODEL_JUDGE` is also a tested model; the report warns about that. Human review is the final authority for `NEEDS_REVIEW` cases.
 
+## Phase 8 Streamlit dashboard
+
+Install the pinned dependencies and run the dashboard from the repository root:
+
+```powershell
+.\.venv\Scripts\python -m pip install -r requirements.txt
+.\.venv\Scripts\python -m streamlit run dashboard/app.py
+```
+
+With the virtual environment activated, the equivalent command is `streamlit run dashboard/app.py`.
+From a different working directory, pass the absolute path to `dashboard/app.py`; each dashboard entry point adds the repository root to its import path.
+
+The dashboard reads `DATABASE_URL` (default `sqlite:///data/smartllm.db`) and `PRICES_PATH` (default `prices.json`). It does not need `GATEWAY_API_KEY` or `GEMINI_API_KEY`. SQLite is opened with `mode=ro` and a 30-second busy timeout; missing, empty, or temporarily locked databases produce an empty state or warning rather than creating or modifying a database.
+
+- **Overview**: request totals, successes, failures, cache hits, average/P50/P95 latency, estimated cost, and requests per day.
+- **Models**: per-model calls, failed calls, tokens, estimated cost, and latency charts.
+- **Evaluation**: run status counts and pass rate/Wilson interval, category results, agent/router accuracy, failed and review cases, and unlinked retry/failure request totals. Incomplete runs and hash mismatches are shown as warnings.
+- **Reliability**: provider errors, HTTP statuses, retries, fallbacks, final failures, filtered/paginated request history, and per-request LLM/tool details. Request question and answer text are not displayed.
+
+Every page has an evaluation-request toggle, date range, refresh button, and cost-estimate disclaimer. If `prices.json` marks prices as notional or every configured price is zero, the dashboard labels that accordingly. A missing call price makes the relevant cost total `N/A`, not a partial sum.
+
+Set `DASHBOARD_PASSWORD` to enable the optional password gate. This is a basic gate, not real authentication; use appropriate network access controls when exposing the dashboard.
+
 ## Known limitations of the rule-based classifier
 
 - Keywords can mislead.
@@ -277,5 +300,5 @@ It cannot prove that routing is generally better, that differences are statistic
 
 - If `GEMINI_API_KEY` or the selected model is missing, `/chat` returns `503 Provider not configured`.
 - Rate limiting and the persistence-failure counter are in-memory only (they reset on restart and are per process).
-- Dashboard, PostgreSQL/Redis, and cross-provider fallback are not built yet.
+- PostgreSQL/Redis and cross-provider fallback are not built yet.
 - Never commit `.env` (it contains secrets).

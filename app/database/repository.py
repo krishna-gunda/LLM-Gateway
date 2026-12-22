@@ -520,6 +520,12 @@ class Repository:
         with Session(self.engine) as session:
             return [self._result_dict(row) for row in session.scalars(statement)]
 
+    def list_eval_runs(self) -> list[dict[str, Any]]:
+        """Return evaluation-run metadata for read-only dashboard selection."""
+        statement = select(EvalRunRow).order_by(EvalRunRow.started_at.desc(), EvalRunRow.id.desc())
+        with Session(self.engine) as session:
+            return [self._run_dict(row) for row in session.scalars(statement)]
+
     def completed_case_ids(self, run_id: str) -> list[str]:
         statement = select(EvalResultRow.test_case_id).where(
             EvalResultRow.run_id == str(run_id),

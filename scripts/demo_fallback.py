@@ -13,7 +13,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from app.config import Settings
-from app.core.fallback import AllAttemptsFailed, run
+from app.core.fallback import run
 from app.core.providers import ProviderResult, ServerError, TimeoutError
 
 

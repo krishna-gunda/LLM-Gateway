@@ -1,4 +1,4 @@
-"""Manual live agent demo (Phase 5). NOT a pytest test.
+r"""Manual live agent demo (Phase 5). NOT a pytest test.
 
 Sends 3 real questions to the running gateway with use_agent=true.
 Run the server first, then run this script.

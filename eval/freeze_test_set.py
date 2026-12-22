@@ -10,7 +10,7 @@ from typing import Callable, Sequence
 
 from app.evaluation.dataset import load_dataset
 
-from eval._common import CATEGORY_COUNTS, TEST_DATASET, TEST_HASH_FILE, sha256_file
+from eval._common import CATEGORY_COUNTS, TEST_DATASET, sha256_file
 
 Emit = Callable[[str], None]
 

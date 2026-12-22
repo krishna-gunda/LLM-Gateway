@@ -14,7 +14,6 @@ from typing import Any, Callable
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.config import Settings
 from app.database.connection import create_db_engine, resolve_database_url
 from app.database.models import EvalRunRow
 from app.database.repository import RUN_ID_PATTERN, Repository

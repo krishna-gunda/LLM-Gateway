@@ -52,6 +52,31 @@ logger = logging.getLogger("app.main")
 EVAL_RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 TEXT_STORE_LIMIT = 2000
 TRUNCATION_MARKER = "…[truncated]"
+MAX_REQUEST_BODY_BYTES = 32_768
+
+
+async def _read_bounded_json(request: Request, max_bytes: int = MAX_REQUEST_BODY_BYTES) -> Any:
+    """Read and parse a JSON body up to max_bytes, returning 413 if oversized."""
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            if int(content_length) > max_bytes:
+                raise HTTPException(status_code=413, detail="Request body too large")
+        except ValueError:
+            pass
+
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(status_code=413, detail="Request body too large")
+        chunks.append(chunk)
+
+    try:
+        return json.loads(b"".join(chunks).decode("utf-8"))
+    except Exception as exc:  # malformed JSON or invalid UTF-8
+        raise HTTPException(status_code=400, detail="Invalid JSON body") from exc
 
 
 def _require_api_key(settings: Settings) -> str:
@@ -363,10 +388,7 @@ def create_app(
             raise HTTPException(status_code=429, detail="Rate limit exceeded")
 
         # 4) Parse and validate the body after auth + rate limit checks.
-        try:
-            body: Any = await request.json()
-        except Exception as exc:  # malformed JSON
-            raise HTTPException(status_code=400, detail="Invalid JSON body") from exc
+        body = await _read_bounded_json(request)
 
         try:
             payload = ChatRequest.model_validate(body)

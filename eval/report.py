@@ -10,7 +10,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Sequence
 
 from app.evaluation.scoring import apply_human_override
 from app.evaluation.stats import nearest_rank, pass_rate, wilson_interval
