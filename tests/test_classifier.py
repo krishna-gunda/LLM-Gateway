@@ -20,6 +20,13 @@ CLASSIFIER_CASES = [
     ("Define API.", "simple", []),
     ("What time is it in Paris?", "simple", []),
     ("Give me a short greeting.", "simple", []),
+    (
+        "What is the difference between Artificial Intelligence and Machine Learning? Explain in 3 simple points.",
+        "simple",
+        ["brief_simple_points"],
+    ),
+    ("Describe this in 2 simple points.", "simple", ["brief_simple_points"]),
+    ("Tell me in 5 simple points.", "simple", ["brief_simple_points"]),
     # Medium (6+)
     ("Explain SQL joins with an example", "medium", ["explain", "example"]),
     ("How do I make tea?", "medium", ["how"]),
@@ -74,3 +81,45 @@ def test_keyword_lists_and_thresholds_are_defined() -> None:
     assert MEDIUM_WORD_THRESHOLD == 30
     assert "debug" in COMPLEX_KEYWORDS
     assert "how" in MEDIUM_KEYWORDS
+
+
+def test_simple_points_override_handles_reported_question_and_variants() -> None:
+    cases = [
+        "What is the difference between Artificial Intelligence and Machine Learning? Explain in 3 simple points.",
+        "Explain in 3 simple points.",
+        "Describe this in 2 simple points.",
+        "Tell me in 5 simple points.",
+    ]
+    for question in cases:
+        result = classify(question)
+        assert result.category == "simple", (question, result.reason)
+        assert "brief_simple_points" in result.reason
+
+
+def test_comparison_questions_remain_medium() -> None:
+    cases = [
+        "What is the difference between RAM and ROM?",
+        "What is the difference between HTTP and HTTPS?",
+        "Explain SQL joins with an example",
+    ]
+    for question in cases:
+        result = classify(question)
+        assert result.category == "medium", (question, result.reason)
+        assert "medium" in result.reason
+
+
+def test_architecture_question_remains_complex() -> None:
+    question = (
+        "Design an end-to-end AI-powered fraud detection system. Explain the architecture, "
+        "algorithms, and trade-offs. Justify your design decisions."
+    )
+    result = classify(question)
+    assert result.category == "complex"
+    assert "architecture" in result.reason
+    assert "design" in result.reason
+
+
+def test_simple_points_override_runs_after_complex_rules() -> None:
+    result = classify("Design the architecture, then explain it in 3 simple points.")
+    assert result.category == "complex"
+    assert "complex_keywords" in result.reason

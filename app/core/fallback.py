@@ -44,6 +44,11 @@ from app.core.providers import (
 
 logger = logging.getLogger("app.core.fallback")
 
+# A timed-out attempt can finish a little after the configured timeout once
+# request/logging overhead is counted. Allow a small margin when checking that
+# one full fallback attempt still fits in the remaining deadline.
+FALLBACK_RESERVE_GRACE_SECONDS = 1.0
+
 
 @dataclass
 class AttemptRecord:
@@ -186,7 +191,7 @@ def run(
 
             # Deadline check before starting a new attempt.
             elapsed = clock() - start
-            if elapsed > deadline_seconds:
+            if elapsed >= deadline_seconds:
                 if last_error is not None and _is_stop_immediately(last_error):
                     _attach_attempts(last_error, attempts)
                     raise last_error
@@ -260,21 +265,39 @@ def run(
                 # Model-not-found is handled above as a stop-immediately error so a
                 # bad model ID is reported instead of being masked by fallback.
 
-                # Retryable errors: retry same model if budget remains.
+                # Retryable errors: retry same model only when the remaining
+                # deadline can fit both the retry and a reserved fallback attempt.
                 retries_used = attempt_number - 1
                 if exc.retryable and retries_used < max_retries:
                     # retry_index is 0-based: 1s, 2s, 4s... with default base=1.
                     wait_seconds = min(base * (2 ** retries_used), max_wait)
                     remaining = deadline_seconds - (clock() - start)
-                    # If there is not enough time left for the backoff wait, do not sleep.
-                    # Fail with the last error.
-                    if remaining < wait_seconds:
-                        if _is_stop_immediately(exc):
-                            _attach_attempts(exc, attempts)
-                            raise
-                        raise AllAttemptsFailed(attempts, last_error)
-                    sleep(wait_seconds)
-                    continue
+
+                    has_fallback_model = model_index + 1 < len(model_list)
+                    # Estimate the next attempt from this one, and reserve one
+                    # full configured attempt for the fallback model.
+                    estimated_attempt_seconds = max(latency_ms / 1000.0, 0.0)
+                    fallback_reserve_seconds = (
+                        float(settings.request_timeout) if has_fallback_model else 0.0
+                    )
+                    required_seconds = (
+                        wait_seconds + estimated_attempt_seconds + fallback_reserve_seconds
+                    )
+                    if remaining >= required_seconds:
+                        sleep(wait_seconds)
+                        continue
+
+                    # Do not spend the remaining deadline on another same-model
+                    # retry when a fallback model can still get a full attempt.
+                    fallback_fits = (
+                        has_fallback_model
+                        and remaining + FALLBACK_RESERVE_GRACE_SECONDS
+                        >= fallback_reserve_seconds
+                    )
+                    if fallback_fits:
+                        break
+
+                    raise AllAttemptsFailed(attempts, last_error)
 
                 # No more retries for this model (either not retryable or retries exhausted).
                 break

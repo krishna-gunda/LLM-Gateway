@@ -41,11 +41,13 @@ MEDIUM_KEYWORDS: tuple[str, ...] = (
     "how",
 )
 
-# Simple factual overrides. Checked after complex signals, before medium
-# signals, so "How many ..." is not pulled medium by the generic "how".
+# Simple overrides. Checked after complex signals, before medium signals,
+# so "How many ..." is not pulled medium by the generic "how", and explicit
+# "in N simple points" requests are not pulled medium by "explain"/"how".
 SIMPLE_OVERRIDE_PATTERNS: tuple[tuple[str, str], ...] = (
     ("factual_count", r"\bhow many\b"),
     ("factual_amount", r"\bhow much\b"),
+    ("brief_simple_points", r"\bin\s+\d+\s+simple\s+points?\b"),
 )
 
 # Medium intent patterns: verification checks and conceptual-purpose questions.

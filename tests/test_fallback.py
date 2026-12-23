@@ -354,6 +354,91 @@ def test_duplicate_or_empty_fallback_not_attempted() -> None:
     assert [a.model for a in exc_info.value.attempts] == ["primary"]
 
 
+def test_timeout_on_primary_reserves_deadline_for_fallback() -> None:
+    settings = make_settings(
+        max_retries=2,
+        backoff_base_seconds=1.0,
+        total_deadline_seconds=60.0,
+        request_timeout=30.0,
+    )
+    now = {"t": 0.0}
+    calls: list[str] = []
+    sleeps: list[float] = []
+
+    def clock() -> float:
+        return now["t"]
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now["t"] += seconds
+
+    def call(model, messages):
+        calls.append(model)
+        if model == "primary":
+            # A realistic per-attempt provider timeout consumes the full 30s.
+            now["t"] += 30.0
+            raise TimeoutError(status_code=504, original_error_type="ServerError")
+        now["t"] += 5.0
+        return ok_result(model)
+
+    result = run(
+        call=call,
+        models=["primary", "fallback"],
+        messages=[{"role": "user", "content": "hi"}],
+        settings=settings,
+        sleep=sleep,
+        clock=clock,
+        request_id="r-fallback-budget",
+    )
+
+    assert calls == ["primary", "fallback"]
+    assert sleeps == []  # skip same-model retry wait; use the remaining budget for fallback
+    assert result.final_model == "fallback"
+    assert result.fallback_used is True
+    assert result.retry_count == 0
+    assert now["t"] <= settings.total_deadline_seconds
+
+
+def test_timeout_consuming_deadline_does_not_start_fallback_attempt() -> None:
+    settings = make_settings(
+        max_retries=2,
+        backoff_base_seconds=1.0,
+        total_deadline_seconds=60.0,
+        request_timeout=30.0,
+    )
+    now = {"t": 0.0}
+    calls: list[str] = []
+    sleeps: list[float] = []
+
+    def clock() -> float:
+        return now["t"]
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now["t"] += seconds
+
+    def call(model, messages):
+        calls.append(model)
+        now["t"] += 59.0
+        raise TimeoutError(status_code=504, original_error_type="ServerError")
+
+    with pytest.raises(AllAttemptsFailed) as exc_info:
+        run(
+            call=call,
+            models=["primary", "fallback"],
+            messages=[{"role": "user", "content": "hi"}],
+            settings=settings,
+            sleep=sleep,
+            clock=clock,
+            request_id="r-deadline-no-fallback",
+        )
+
+    assert calls == ["primary"]
+    assert sleeps == []
+    assert len(exc_info.value.attempts) == 1
+    assert isinstance(exc_info.value.last_error, TimeoutError)
+
+
 def test_rate_limit_stops_without_retry_or_fallback() -> None:
     settings = make_settings(max_retries=1)
     sleeps: list[float] = []

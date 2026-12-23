@@ -97,6 +97,7 @@ def test_send_chat_request_rejects_empty_and_missing_key():
         (422, "Validation error", "422"),
         (429, "Rate limit exceeded", "Gateway rate limit exceeded"),
         (429, "Provider rate limit exceeded", "Gemini provider rate limit or Free Tier quota exceeded"),
+        (504, "Provider request timed out", "Provider error or timeout (Provider request timed out)"),
         (429, "Upstream busy", "Rate limit exceeded (Upstream busy)"),
         (500, "Internal error", "500"),
         (503, "Provider not configured", "Provider not configured"),
@@ -144,6 +145,11 @@ def test_send_chat_request_handles_network_and_timeout_errors_without_retries(ex
     assert calls == 1
     assert outcome.ok is False
     assert expected_snippet in (outcome.error or "")
+
+
+def test_default_client_timeout_exceeds_backend_total_deadline():
+    settings = Settings(_env_file=None)
+    assert chat_client.DEFAULT_REQUEST_TIMEOUT_SECONDS > settings.total_deadline_seconds
 
 
 def test_playground_renders_sends_displays_metadata_history_and_clears(monkeypatch):
