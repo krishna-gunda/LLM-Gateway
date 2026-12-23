@@ -13,8 +13,26 @@ from dotenv import dotenv_values
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_GATEWAY_URL = "http://127.0.0.1:8000"
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 65.0
+DEFAULT_ANALYTICS_TIMEOUT_SECONDS = 15.0
+ANALYTICS_PAGE_LIMIT = 100
 MAX_QUESTION_CHARS = 4000
 VALID_STRATEGIES: tuple[Literal["auto", "cheap", "strong"], ...] = ("auto", "cheap", "strong")
+SAFE_REQUEST_FIELDS = (
+    "request_id",
+    "created_at",
+    "strategy",
+    "category",
+    "final_model",
+    "status",
+    "latency_ms",
+    "fallback_used",
+    "cache_hit",
+    "eval_run_id",
+)
+
+
+class GatewayBackendError(Exception):
+    """Safe, secret-free error raised when remote gateway analytics fail."""
 
 
 @dataclass(frozen=True)
@@ -203,3 +221,138 @@ def send_chat_request(
         )
 
     return ChatCallOutcome(ok=True, data=data, status_code=response.status_code)
+
+
+def resolve_analytics_config(
+    *,
+    secrets: Any | None = None,
+    allow_dotenv: bool = False,
+) -> tuple[str, str] | None:
+    """Return (base_url, api_key) for remote analytics, or None if no key is configured."""
+    base_url, api_key = resolve_gateway_config(secrets=secrets, allow_dotenv=allow_dotenv)
+    if not api_key:
+        return None
+    return base_url, api_key
+
+
+def _safe_request_record(raw: dict[str, Any]) -> dict[str, Any]:
+    return {key: raw.get(key) for key in SAFE_REQUEST_FIELDS}
+
+
+def _analytics_get_json(
+    url: str,
+    *,
+    base_url: str,
+    api_key: str,
+    params: dict[str, Any] | None = None,
+    client: httpx.Client,
+    allow_not_found: bool = False,
+) -> dict[str, Any] | None:
+    headers = {"X-API-Key": api_key}
+    try:
+        response = client.get(url, params=params, headers=headers)
+    except httpx.TimeoutException as exc:
+        raise GatewayBackendError("Gateway request timed out while loading analytics.") from exc
+    except httpx.RequestError as exc:
+        raise GatewayBackendError(f"Could not connect to gateway backend at {base_url}.") from exc
+
+    if allow_not_found and response.status_code == 404:
+        return None
+    if response.status_code == 401:
+        raise GatewayBackendError("Authentication failed (HTTP 401): check gateway API key.")
+    if response.status_code >= 400:
+        raise GatewayBackendError(f"Gateway backend error (HTTP {response.status_code}).")
+
+    try:
+        payload = response.json()
+    except Exception as exc:
+        raise GatewayBackendError("Gateway backend returned an invalid JSON payload.") from exc
+
+    if not isinstance(payload, dict):
+        raise GatewayBackendError("Gateway backend returned an unexpected payload.")
+    return payload
+
+
+def fetch_requests_history(
+    *,
+    base_url: str,
+    api_key: str,
+    include_eval: bool = False,
+    max_requests: int = 100_000,
+    timeout_seconds: float = DEFAULT_ANALYTICS_TIMEOUT_SECONDS,
+    client: httpx.Client | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch paginated request history from GET /requests without text fields."""
+    clean_url = (base_url or DEFAULT_GATEWAY_URL).strip().rstrip("/")
+    clean_key = (api_key or "").strip()
+    if not clean_key:
+        raise GatewayBackendError("Gateway API key is not configured.")
+
+    own_client = client is None
+    active_client = client or httpx.Client(timeout=timeout_seconds)
+    collected: list[dict[str, Any]] = []
+    offset = 0
+    try:
+        while len(collected) < max_requests:
+            page_limit = min(ANALYTICS_PAGE_LIMIT, max_requests - len(collected))
+            payload = _analytics_get_json(
+                f"{clean_url}/requests",
+                base_url=clean_url,
+                api_key=clean_key,
+                params={
+                    "limit": page_limit,
+                    "offset": offset,
+                    "include_eval": "true" if include_eval else "false",
+                },
+                client=active_client,
+            )
+            items = payload.get("items") if payload is not None else None
+            if not isinstance(items, list):
+                raise GatewayBackendError("Gateway backend returned an invalid requests list.")
+            for item in items:
+                if isinstance(item, dict):
+                    collected.append(_safe_request_record(item))
+            if len(items) < page_limit:
+                break
+            offset += len(items)
+    finally:
+        if own_client:
+            active_client.close()
+    return collected
+
+
+def fetch_request_detail(
+    *,
+    request_id: str,
+    base_url: str,
+    api_key: str,
+    timeout_seconds: float = DEFAULT_ANALYTICS_TIMEOUT_SECONDS,
+    client: httpx.Client | None = None,
+) -> dict[str, Any] | None:
+    """Fetch a single request detail from GET /requests/{request_id} without text fields."""
+    clean_url = (base_url or DEFAULT_GATEWAY_URL).strip().rstrip("/")
+    clean_key = (api_key or "").strip()
+    if not clean_key:
+        raise GatewayBackendError("Gateway API key is not configured.")
+
+    own_client = client is None
+    active_client = client or httpx.Client(timeout=timeout_seconds)
+    try:
+        payload = _analytics_get_json(
+            f"{clean_url}/requests/{request_id}",
+            base_url=clean_url,
+            api_key=clean_key,
+            client=active_client,
+            allow_not_found=True,
+        )
+    finally:
+        if own_client:
+            active_client.close()
+
+    if payload is None:
+        return None
+
+    detail = _safe_request_record(payload)
+    detail["llm_calls"] = list(payload.get("llm_calls") or [])
+    detail["tool_executions"] = list(payload.get("tool_executions") or [])
+    return detail

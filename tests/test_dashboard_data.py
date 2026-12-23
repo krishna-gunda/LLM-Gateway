@@ -7,6 +7,7 @@ import sqlite3
 from datetime import date
 from pathlib import Path
 
+import httpx
 import pandas as pd
 import pytest
 from sqlalchemy import inspect
@@ -15,7 +16,7 @@ from sqlalchemy.exc import OperationalError
 from app.database.connection import create_db_engine
 from app.database.repository import Repository
 from app.evaluation.stats import wilson_interval
-from dashboard import data
+from dashboard import chat_client, data
 
 
 PRICES = {
@@ -520,3 +521,233 @@ def test_evaluation_date_range_filters_runs(dashboard_db, tmp_path):
     )
 
     assert [run["run_id"] for run in result["runs"]] == ["run-new"]
+
+
+def test_remote_analytics_pagination_filtering_and_metrics(tmp_path, monkeypatch):
+    missing_db = tmp_path / "missing.sqlite3"
+    missing_url = f"sqlite:///{missing_db}"
+    secret_key = "super-secret-gateway-key"
+
+    monkeypatch.setenv("GATEWAY_BASE_URL", "https://gateway.example.com/")
+    monkeypatch.setenv("GATEWAY_API_KEY", secret_key)
+    monkeypatch.setattr(chat_client, "ANALYTICS_PAGE_LIMIT", 2)
+
+    all_items = [
+        {
+            "request_id": "req-1",
+            "created_at": "2026-12-20T10:00:00.000+00:00",
+            "strategy": "auto",
+            "question": "PRIVATE_QUESTION_MUST_NOT_LEAK",
+            "response": "PRIVATE_RESPONSE_MUST_NOT_LEAK",
+            "category": "simple",
+            "final_model": "model-a",
+            "status": 200,
+            "latency_ms": 10.0,
+            "fallback_used": False,
+            "cache_hit": False,
+            "eval_run_id": None,
+        },
+        {
+            "request_id": "req-2",
+            "created_at": "2026-12-21T10:00:00.000+00:00",
+            "strategy": "auto",
+            "question": "PRIVATE_QUESTION_MUST_NOT_LEAK",
+            "response": "PRIVATE_RESPONSE_MUST_NOT_LEAK",
+            "category": "complex",
+            "final_model": "model-b",
+            "status": 503,
+            "latency_ms": 20.0,
+            "fallback_used": True,
+            "cache_hit": False,
+            "eval_run_id": None,
+        },
+        {
+            "request_id": "req-3",
+            "created_at": "2026-12-21T12:00:00.000+00:00",
+            "strategy": "auto",
+            "category": "simple",
+            "final_model": "model-a",
+            "status": 200,
+            "latency_ms": 1.0,
+            "fallback_used": False,
+            "cache_hit": True,
+            "eval_run_id": None,
+        },
+    ]
+    details = {
+        "req-1": {
+            **all_items[0],
+            "llm_calls": [
+                {
+                    "request_id": "req-1",
+                    "model": "model-a",
+                    "attempt": 1,
+                    "status": "ok",
+                    "error_type": None,
+                    "latency_ms": 10.0,
+                    "input_tokens": 100,
+                    "output_tokens": 50,
+                    "estimated_cost": 0.25,
+                    "price_missing": False,
+                }
+            ],
+            "tool_executions": [],
+        },
+        "req-2": {
+            **all_items[1],
+            "llm_calls": [
+                {
+                    "request_id": "req-2",
+                    "model": "model-a",
+                    "attempt": 1,
+                    "status": "error",
+                    "error_type": "ServerError",
+                    "latency_ms": 5.0,
+                },
+                {
+                    "request_id": "req-2",
+                    "model": "model-b",
+                    "attempt": 2,
+                    "status": "error",
+                    "error_type": "ServerError",
+                    "latency_ms": 7.0,
+                },
+            ],
+            "tool_executions": [{"tool_name": "calculator", "status": "ok"}],
+        },
+    }
+    seen_paths: list[tuple[str, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers.get("x-api-key") == secret_key
+        seen_paths.append((request.url.path, request.url.query.decode("utf-8") if request.url.query else None))
+        if request.url.path == "/requests":
+            limit = int(request.url.params["limit"])
+            offset = int(request.url.params["offset"])
+            return httpx.Response(200, json={"items": all_items[offset : offset + limit]})
+        if request.url.path.startswith("/requests/"):
+            rid = request.url.path.rsplit("/", 1)[-1]
+            if rid in details:
+                return httpx.Response(200, json=details[rid])
+            return httpx.Response(404, json={"detail": "Request not found"})
+        return httpx.Response(404)
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda *args, **kwargs: real_client(transport=httpx.MockTransport(handler)),
+    )
+
+    ov = data.overview(missing_url)
+    assert ov["error"] is None
+    assert ov["total"] == 3
+    assert ov["ok"] == 2
+    assert ov["failed"] == 1
+    assert ov["cache_hits"] == 1
+    assert ov["avg_latency_ms"] == pytest.approx(15.0)
+    assert ov["p50_latency_ms"] == pytest.approx(10.0)
+    assert ov["p95_latency_ms"] == pytest.approx(20.0)
+    assert ov["estimated_cost"] == pytest.approx(0.25)
+    # Cache hit req-3 must not trigger a /requests/req-3 detail fetch.
+    assert not any(path == "/requests/req-3" for path, _ in seen_paths)
+
+    seen_paths.clear()
+    mod = data.models(
+        missing_url,
+        start_date=date(2026, 12, 21),
+        end_date=date(2026, 12, 21),
+    )
+    assert mod["error"] is None
+    # Date filter excludes req-1, cache_hit excludes req-3 -> only req-2 detail fetched.
+    assert [path for path, _ in seen_paths if path.startswith("/requests/")] == ["/requests/req-2"]
+    assert mod["models"]["model"].tolist() == ["model-a", "model-b"]
+
+    rel = data.reliability(missing_url)
+    assert rel["error"] is None
+    assert rel["retries"] == 1
+    assert rel["fallback_count"] == 1
+    assert rel["final_failures"] == 1
+    assert rel["error_types"].to_dict("records") == [{"error_type": "ServerError", "count": 2}]
+    history_text = rel["history"].to_string()
+    assert "PRIVATE_QUESTION_MUST_NOT_LEAK" not in history_text
+    assert "PRIVATE_RESPONSE_MUST_NOT_LEAK" not in history_text
+
+    det = data.request_detail(missing_url, "req-2")
+    assert det["error"] is None
+    assert det["detail"] is not None
+    assert "question" not in det["detail"]
+    assert "response" not in det["detail"]
+    assert det["detail"]["tool_executions"] == [{"tool_name": "calculator", "status": "ok"}]
+
+    missing_det = data.request_detail(missing_url, "req-404")
+    assert missing_det == {"error": None, "detail": None}
+    assert not missing_db.exists()
+
+
+@pytest.mark.parametrize(
+    ("handler_factory", "expected_snippet"),
+    [
+        (
+            lambda: (_ for _ in ()).throw(httpx.ReadTimeout("timeout")),
+            "timed out",
+        ),
+        (
+            lambda: (_ for _ in ()).throw(httpx.ConnectError("refused")),
+            "Could not connect",
+        ),
+        (
+            lambda: httpx.Response(401, json={"detail": "Invalid or missing API key"}),
+            "401",
+        ),
+        (
+            lambda: httpx.Response(503, json={"detail": "Unavailable"}),
+            "503",
+        ),
+    ],
+)
+def test_remote_analytics_handles_errors_without_exposing_api_key(
+    tmp_path,
+    monkeypatch,
+    handler_factory,
+    expected_snippet,
+):
+    missing_url = f"sqlite:///{tmp_path / 'missing.sqlite3'}"
+    secret_key = "super-secret-gateway-key-must-never-leak"
+    monkeypatch.setenv("GATEWAY_BASE_URL", "https://gateway.example.com")
+    monkeypatch.setenv("GATEWAY_API_KEY", secret_key)
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda *args, **kwargs: real_client(
+            transport=httpx.MockTransport(lambda _req: handler_factory())
+        ),
+    )
+
+    for result in (
+        data.overview(missing_url),
+        data.models(missing_url),
+        data.reliability(missing_url),
+        data.request_detail(missing_url, "req-1"),
+    ):
+        assert result["error"] is not None
+        assert expected_snippet in result["error"]
+        assert secret_key not in result["error"]
+
+
+def test_remote_analytics_reads_streamlit_secrets_without_dotenv(tmp_path, monkeypatch):
+    monkeypatch.delenv("GATEWAY_BASE_URL", raising=False)
+    monkeypatch.delenv("GATEWAY_API_KEY", raising=False)
+    monkeypatch.setattr(chat_client, "_has_streamlit_secrets_file", lambda: True)
+    monkeypatch.setattr(
+        data,
+        "_streamlit_secrets",
+        lambda: {"GATEWAY_BASE_URL": "https://render.example.com/", "GATEWAY_API_KEY": "st-secret"},
+    )
+
+    assert data._remote_config() == ("https://render.example.com", "st-secret")
+
+    monkeypatch.setattr(data, "_streamlit_secrets", lambda: {})
+    assert data._remote_config() is None

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Iterator, Sequence
 from urllib.parse import unquote
 
+import httpx
 import pandas as pd
 from sqlalchemy import create_engine
 from sqlalchemy.engine import Engine
@@ -19,6 +20,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.database.repository import Repository, nearest_rank
 from app.evaluation.stats import pass_rate
 from app.monitoring.cost import load_prices, resolve_prices_path
+from dashboard import chat_client
 from eval._common import RESULTS_DIR, load_meta
 from eval.report import (
     _agent_accuracy,
@@ -98,6 +100,56 @@ def _database_error(exc: Exception) -> str:
     if isinstance(exc, FileNotFoundError):
         return "Database file is missing."
     return f"Database unavailable ({type(exc).__name__})."
+
+
+def _streamlit_secrets() -> Any | None:
+    try:
+        import streamlit as st
+
+        return getattr(st, "secrets", None)
+    except Exception:
+        return None
+
+
+def _remote_config() -> tuple[str, str] | None:
+    return chat_client.resolve_analytics_config(
+        secrets=_streamlit_secrets(),
+        allow_dotenv=False,
+    )
+
+
+def _remote_snapshot(
+    base_url: str,
+    api_key: str,
+    *,
+    include_eval: bool,
+    start_date: date | None,
+    end_date: date | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    with httpx.Client(timeout=chat_client.DEFAULT_ANALYTICS_TIMEOUT_SECONDS) as client:
+        all_requests = chat_client.fetch_requests_history(
+            base_url=base_url,
+            api_key=api_key,
+            include_eval=include_eval,
+            max_requests=MAX_DASHBOARD_REQUESTS,
+            client=client,
+        )
+        filtered = [
+            req for req in all_requests if _in_date_range(req, start_date, end_date)
+        ]
+        calls: list[dict[str, Any]] = []
+        for req in filtered:
+            if req.get("cache_hit"):
+                continue
+            detail = chat_client.fetch_request_detail(
+                request_id=str(req["request_id"]),
+                base_url=base_url,
+                api_key=api_key,
+                client=client,
+            )
+            if detail is not None:
+                calls.extend(detail.get("llm_calls") or [])
+    return filtered, calls
 
 
 def _in_date_range(request: dict[str, Any], start_date: date | None, end_date: date | None) -> bool:
@@ -314,27 +366,40 @@ def overview(
     end_date: date | None = None,
 ) -> dict[str, Any]:
     try:
-        with _repository(database_url) as repository:
-            analytics = (
-                repository.overview(include_eval=include_eval)
-                if start_date is None and end_date is None
-                else None
+        analytics = None
+        try:
+            with _repository(database_url) as repository:
+                analytics = (
+                    repository.overview(include_eval=include_eval)
+                    if start_date is None and end_date is None
+                    else None
+                )
+                if analytics is not None:
+                    requests = _filtered_requests(
+                        repository,
+                        include_eval=include_eval,
+                        start_date=start_date,
+                        end_date=end_date,
+                    )
+                    calls = []
+                else:
+                    requests, calls = _filtered_snapshot(
+                        repository,
+                        include_eval=include_eval,
+                        start_date=start_date,
+                        end_date=end_date,
+                    )
+        except FileNotFoundError:
+            remote = _remote_config()
+            if remote is None:
+                raise
+            requests, calls = _remote_snapshot(
+                remote[0],
+                remote[1],
+                include_eval=include_eval,
+                start_date=start_date,
+                end_date=end_date,
             )
-            if analytics is not None:
-                requests = _filtered_requests(
-                    repository,
-                    include_eval=include_eval,
-                    start_date=start_date,
-                    end_date=end_date,
-                )
-                calls = []
-            else:
-                requests, calls = _filtered_snapshot(
-                    repository,
-                    include_eval=include_eval,
-                    start_date=start_date,
-                    end_date=end_date,
-                )
         result = _overview_from_snapshot(requests, calls)
         if analytics is not None:
             successful = int(analytics["status_counts"].get("200", 0))
@@ -358,6 +423,8 @@ def overview(
                 ),
             )
         return {"error": None, **result}
+    except chat_client.GatewayBackendError as exc:
+        return {"error": str(exc)}
     except (OSError, sqlite3.Error, SQLAlchemyError, ValueError) as exc:
         return {"error": _database_error(exc)}
 
@@ -369,59 +436,110 @@ def models(
     start_date: date | None = None,
     end_date: date | None = None,
 ) -> dict[str, Any]:
+    empty_columns = [
+        "model",
+        "calls",
+        "failed_calls",
+        "input_tokens",
+        "output_tokens",
+        "estimated_cost",
+        "calls_with_missing_price",
+        "avg_latency_ms",
+    ]
     try:
-        with _repository(database_url) as repository:
-            if start_date is None and end_date is None:
-                model_rows = repository.by_model(include_eval=include_eval)
-                model_frame = pd.DataFrame(
-                    [
-                        {
-                            "model": row["model"],
-                            "calls": row["calls"],
-                            "failed_calls": row["failed_calls"],
-                            "input_tokens": row["input_tokens"],
-                            "output_tokens": row["output_tokens"],
-                            "estimated_cost": (
-                                None
-                                if not row["total_cost_is_complete"]
-                                else row["estimated_cost_known_prices_only"]
-                            ),
-                            "calls_with_missing_price": row["calls_with_missing_price"],
-                            "avg_latency_ms": row["avg_latency_ms"],
-                        }
-                        for row in model_rows
-                    ],
-                    columns=[
-                        "model",
-                        "calls",
-                        "failed_calls",
-                        "input_tokens",
-                        "output_tokens",
-                        "estimated_cost",
-                        "calls_with_missing_price",
-                        "avg_latency_ms",
-                    ],
-                )
-            else:
-                _, calls = _filtered_snapshot(
-                    repository,
-                    include_eval=include_eval,
-                    start_date=start_date,
-                    end_date=end_date,
-                )
-                model_frame = _models_from_snapshot(calls)
+        try:
+            with _repository(database_url) as repository:
+                if start_date is None and end_date is None:
+                    model_rows = repository.by_model(include_eval=include_eval)
+                    model_frame = pd.DataFrame(
+                        [
+                            {
+                                "model": row["model"],
+                                "calls": row["calls"],
+                                "failed_calls": row["failed_calls"],
+                                "input_tokens": row["input_tokens"],
+                                "output_tokens": row["output_tokens"],
+                                "estimated_cost": (
+                                    None
+                                    if not row["total_cost_is_complete"]
+                                    else row["estimated_cost_known_prices_only"]
+                                ),
+                                "calls_with_missing_price": row["calls_with_missing_price"],
+                                "avg_latency_ms": row["avg_latency_ms"],
+                            }
+                            for row in model_rows
+                        ],
+                        columns=empty_columns,
+                    )
+                else:
+                    _, calls = _filtered_snapshot(
+                        repository,
+                        include_eval=include_eval,
+                        start_date=start_date,
+                        end_date=end_date,
+                    )
+                    model_frame = _models_from_snapshot(calls)
+        except FileNotFoundError:
+            remote = _remote_config()
+            if remote is None:
+                raise
+            _, calls = _remote_snapshot(
+                remote[0],
+                remote[1],
+                include_eval=include_eval,
+                start_date=start_date,
+                end_date=end_date,
+            )
+            model_frame = _models_from_snapshot(calls)
         return {"error": None, "models": model_frame}
+    except chat_client.GatewayBackendError as exc:
+        return {"error": str(exc), "models": pd.DataFrame(columns=empty_columns)}
     except (OSError, sqlite3.Error, SQLAlchemyError, ValueError) as exc:
-        return {"error": _database_error(exc), "models": pd.DataFrame(columns=[
-            "model",
-            "calls",
-            "failed_calls",
-            "input_tokens",
-            "output_tokens",
-            "estimated_cost",
-            "calls_with_missing_price",
-            "avg_latency_ms",
-        ])}
+        return {"error": _database_error(exc), "models": pd.DataFrame(columns=empty_columns)}
+
+
+def _reliability_from_snapshot(
+    requests: list[dict[str, Any]],
+    calls: list[dict[str, Any]],
+    analytics: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    statuses: dict[str, int] = {}
+    error_types: dict[str, int] = {}
+    for request in requests:
+        status = str(request["status"])
+        statuses[status] = statuses.get(status, 0) + 1
+    for call in calls:
+        error_type = call.get("error_type")
+        if error_type:
+            key = str(error_type)
+            error_types[key] = error_types.get(key, 0) + 1
+    return {
+        "error": None,
+        "error_types": pd.DataFrame(
+            [{"error_type": key, "count": value} for key, value in sorted(error_types.items())]
+        ),
+        "http_statuses": pd.DataFrame(
+            [{"status": key, "count": value} for key, value in sorted(statuses.items())]
+        ),
+        "retries": sum(1 for call in calls if int(call.get("attempt") or 1) > 1),
+        "fallback_count": (
+            analytics["fallback_requests"]
+            if analytics is not None
+            else sum(1 for request in requests if request.get("fallback_used"))
+        ),
+        "final_failures": (
+            analytics["requests"] - analytics["successful_requests"]
+            if analytics is not None
+            else sum(1 for request in requests if int(request["status"]) != 200)
+        ),
+        "history": _safe_history(requests, calls),
+        "filter_options": {
+            "strategies": sorted({str(request["strategy"]) for request in requests}),
+            "categories": sorted({str(request["category"]) for request in requests if request["category"]}),
+            "models": sorted({str(request["final_model"]) for request in requests if request["final_model"]}),
+            "statuses": sorted({int(request["status"]) for request in requests}),
+        },
+    }
 
 
 def reliability(
@@ -432,54 +550,42 @@ def reliability(
     end_date: date | None = None,
 ) -> dict[str, Any]:
     try:
-        with _repository(database_url) as repository:
-            analytics = (
-                repository.reliability(include_eval=include_eval)
-                if start_date is None and end_date is None
-                else None
-            )
-            requests, calls = _filtered_snapshot(
-                repository,
+        analytics = None
+        try:
+            with _repository(database_url) as repository:
+                analytics = (
+                    repository.reliability(include_eval=include_eval)
+                    if start_date is None and end_date is None
+                    else None
+                )
+                requests, calls = _filtered_snapshot(
+                    repository,
+                    include_eval=include_eval,
+                    start_date=start_date,
+                    end_date=end_date,
+                )
+        except FileNotFoundError:
+            remote = _remote_config()
+            if remote is None:
+                raise
+            requests, calls = _remote_snapshot(
+                remote[0],
+                remote[1],
                 include_eval=include_eval,
                 start_date=start_date,
                 end_date=end_date,
             )
-        statuses: dict[str, int] = {}
-        error_types: dict[str, int] = {}
-        for request in requests:
-            status = str(request["status"])
-            statuses[status] = statuses.get(status, 0) + 1
-        for call in calls:
-            error_type = call.get("error_type")
-            if error_type:
-                key = str(error_type)
-                error_types[key] = error_types.get(key, 0) + 1
+        return _reliability_from_snapshot(requests, calls, analytics=analytics)
+    except chat_client.GatewayBackendError as exc:
         return {
-            "error": None,
-            "error_types": pd.DataFrame(
-                [{"error_type": key, "count": value} for key, value in sorted(error_types.items())]
-            ),
-            "http_statuses": pd.DataFrame(
-                [{"status": key, "count": value} for key, value in sorted(statuses.items())]
-            ),
-            "retries": sum(1 for call in calls if int(call.get("attempt") or 1) > 1),
-            "fallback_count": (
-                analytics["fallback_requests"]
-                if analytics is not None
-                else sum(1 for request in requests if request.get("fallback_used"))
-            ),
-            "final_failures": (
-                analytics["requests"] - analytics["successful_requests"]
-                if analytics is not None
-                else sum(1 for request in requests if int(request["status"]) != 200)
-            ),
-            "history": _safe_history(requests, calls),
-            "filter_options": {
-                "strategies": sorted({str(request["strategy"]) for request in requests}),
-                "categories": sorted({str(request["category"]) for request in requests if request["category"]}),
-                "models": sorted({str(request["final_model"]) for request in requests if request["final_model"]}),
-                "statuses": sorted({int(request["status"]) for request in requests}),
-            },
+            "error": str(exc),
+            "error_types": pd.DataFrame(columns=["error_type", "count"]),
+            "http_statuses": pd.DataFrame(columns=["status", "count"]),
+            "retries": 0,
+            "fallback_count": 0,
+            "final_failures": 0,
+            "history": pd.DataFrame(columns=list(HISTORY_COLUMNS)),
+            "filter_options": {"strategies": [], "categories": [], "models": [], "statuses": []},
         }
     except (OSError, sqlite3.Error, SQLAlchemyError, ValueError) as exc:
         return {
@@ -558,8 +664,18 @@ def paginate_history(
 
 def request_detail(database_url: str, request_id: str) -> dict[str, Any]:
     try:
-        with _repository(database_url) as repository:
-            detail = repository.get_request(request_id)
+        try:
+            with _repository(database_url) as repository:
+                detail = repository.get_request(request_id)
+        except FileNotFoundError:
+            remote = _remote_config()
+            if remote is None:
+                raise
+            detail = chat_client.fetch_request_detail(
+                request_id=request_id,
+                base_url=remote[0],
+                api_key=remote[1],
+            )
         if detail is None:
             return {"error": None, "detail": None}
         return {
@@ -576,6 +692,8 @@ def request_detail(database_url: str, request_id: str) -> dict[str, Any]:
                 "tool_executions": detail["tool_executions"],
             },
         }
+    except chat_client.GatewayBackendError as exc:
+        return {"error": str(exc), "detail": None}
     except (OSError, sqlite3.Error, SQLAlchemyError, ValueError) as exc:
         return {"error": _database_error(exc), "detail": None}
 
