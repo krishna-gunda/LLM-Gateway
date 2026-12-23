@@ -46,6 +46,8 @@ from app.monitoring.cost import estimate_call_cost, load_prices, response_cost
 from app.monitoring.counters import persistence_write_failures
 from app.rate_limit import RateLimiter
 from app.schemas import ChatRequest, ChatResponse, ToolCallInfo
+from eval._common import RESULTS_DIR, load_meta
+from eval.report import _agent_accuracy, _by_category, _collect_run, _effective_status, _summary
 
 logger = logging.getLogger("app.main")
 
@@ -118,6 +120,42 @@ def _cap_text(value: str | None, limit: int = TEXT_STORE_LIMIT) -> str | None:
     if limit <= len(TRUNCATION_MARKER):
         return TRUNCATION_MARKER[:limit]
     return value[: limit - len(TRUNCATION_MARKER)] + TRUNCATION_MARKER
+
+
+def _eval_router_accuracy(results: list[dict[str, Any]]) -> float | None:
+    selected = [
+        row
+        for row in results
+        if row.get("expected_category") in {"simple", "medium", "complex"}
+    ]
+    if not selected:
+        return None
+    correct = sum(
+        1 for row in selected
+        if row.get("expected_category") == row.get("router_category")
+    )
+    return (correct / len(selected)) if selected else None
+
+
+def _eval_run_complete(run: dict[str, Any], results: list[dict[str, Any]]) -> bool:
+    db_run = run.get("db_run")
+    return bool(
+        db_run
+        and db_run.get("completed_at")
+        and len(results) >= int(db_run.get("planned_cases") or 0)
+        and not any(row.get("final_status") == "ERROR" for row in results)
+    )
+
+
+def _eval_run_hashes(run: dict[str, Any], meta: dict[str, Any] | None) -> dict[str, str | None]:
+    db_run = run.get("db_run") or {}
+    metadata = meta or {}
+    return {
+        "dataset_sha256": db_run.get("dataset_sha256"),
+        "classifier_sha256": metadata.get("classifier_sha256"),
+        "prices_sha256": metadata.get("prices_sha256"),
+        "scoring_sha256": metadata.get("scoring_sha256"),
+    }
 
 
 def _attempts_from(exc: Exception) -> list[Any]:
@@ -723,5 +761,72 @@ def create_app(
         if detail is None:
             raise HTTPException(status_code=404, detail="Request not found")
         return detail
+
+    @app.get("/eval/runs")
+    def list_eval_runs(request: Request) -> dict[str, Any]:
+        _require_request_key(request)
+        runs = repository_instance.list_eval_runs()
+        items = [
+            {
+                "run_id": run["run_id"],
+                "strategy": run.get("strategy"),
+                "dataset_name": run.get("dataset_name"),
+                "started_at": run.get("started_at"),
+                "completed_at": run.get("completed_at"),
+                "planned_cases": run.get("planned_cases"),
+            }
+            for run in runs
+        ]
+        return {"items": items}
+
+    @app.get("/eval/runs/{run_id}")
+    def get_eval_run_detail(run_id: str, request: Request) -> dict[str, Any]:
+        _require_request_key(request)
+        run_id = _validate_eval_run_id(run_id)
+        assert run_id is not None
+        db_run = next((row for row in repository_instance.list_eval_runs() if str(row["run_id"]) == run_id), None)
+        if db_run is None:
+            raise HTTPException(status_code=404, detail="Evaluation run not found")
+
+        meta = load_meta(run_id, RESULTS_DIR)
+        collected = _collect_run(
+            run_id=run_id,
+            repository=repository_instance,
+            meta=meta,
+            prices=prices,
+        )
+        results = collected["results"]
+        failed_cases = [
+            {
+                "case_id": row["test_case_id"],
+                "status": _effective_status(row),
+                "reason": row.get("reason"),
+                "answer_excerpt": row.get("answer_excerpt"),
+            }
+            for row in results
+            if _effective_status(row) in {"FAIL", "NEEDS_REVIEW"}
+        ]
+        return {
+            "run_id": run_id,
+            "strategy": collected["strategy"],
+            "dataset_name": db_run.get("dataset_name"),
+            "started_at": db_run.get("started_at"),
+            "completed_at": db_run.get("completed_at"),
+            "planned_cases": db_run.get("planned_cases"),
+            "complete": _eval_run_complete(collected, results),
+            "counts": _summary(results),
+            "by_category": _by_category(results),
+            "agent_accuracy": _agent_accuracy(results),
+            "router_accuracy": _eval_router_accuracy(results),
+            "router_n": sum(
+                1
+                for row in results
+                if row.get("expected_category") in {"simple", "medium", "complex"}
+            ),
+            "failed_cases": failed_cases,
+            "unlinked_requests": len(collected["unlinked_requests"]),
+            "unlinked_cost": collected["unlinked_cost"].text,
+            "hashes": _eval_run_hashes(collected, meta),
+        }
 
     return app

@@ -497,6 +497,30 @@ def test_empty_eval_run_selection_is_empty(dashboard_db, tmp_path):
     assert result["runs"] == []
 
 
+def test_empty_evaluation_history_remote(tmp_path, monkeypatch):
+    missing_url = f"sqlite:///{tmp_path / 'missing.sqlite3'}"
+    monkeypatch.setenv("GATEWAY_BASE_URL", "https://gateway.example.com")
+    monkeypatch.setenv("GATEWAY_API_KEY", "secret-key")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers.get("x-api-key") == "secret-key"
+        if request.url.path == "/eval/runs":
+            return httpx.Response(200, json={"items": []})
+        return httpx.Response(404)
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda *args, **kwargs: real_client(transport=httpx.MockTransport(handler)),
+    )
+
+    result = data.evaluations(missing_url, str(tmp_path / "prices.json"))
+    assert result["error"] is None
+    assert result["available_runs"] == []
+    assert result["runs"] == []
+
+
 def test_evaluation_date_range_filters_runs(dashboard_db, tmp_path):
     _, url, repository, prices_path = dashboard_db
     for run_id, started_at in (
@@ -731,6 +755,7 @@ def test_remote_analytics_handles_errors_without_exposing_api_key(
         data.models(missing_url),
         data.reliability(missing_url),
         data.request_detail(missing_url, "req-1"),
+        data.evaluations(missing_url, str(tmp_path / "prices.json")),
     ):
         assert result["error"] is not None
         assert expected_snippet in result["error"]

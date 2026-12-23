@@ -239,6 +239,73 @@ def _safe_request_record(raw: dict[str, Any]) -> dict[str, Any]:
     return {key: raw.get(key) for key in SAFE_REQUEST_FIELDS}
 
 
+def fetch_eval_runs(
+    *,
+    base_url: str,
+    api_key: str,
+    timeout_seconds: float = DEFAULT_ANALYTICS_TIMEOUT_SECONDS,
+    client: httpx.Client | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch evaluation run metadata from GET /eval/runs."""
+    clean_url = (base_url or DEFAULT_GATEWAY_URL).strip().rstrip("/")
+    clean_key = (api_key or "").strip()
+    if not clean_key:
+        raise GatewayBackendError("Gateway API key is not configured.")
+
+    own_client = client is None
+    active_client = client or httpx.Client(timeout=timeout_seconds)
+    try:
+        payload = _analytics_get_json(
+            f"{clean_url}/eval/runs",
+            base_url=clean_url,
+            api_key=clean_key,
+            client=active_client,
+        )
+    finally:
+        if own_client:
+            active_client.close()
+
+    items = payload.get("items") if payload is not None else None
+    if not isinstance(items, list):
+        raise GatewayBackendError("Gateway backend returned an invalid evaluation run list.")
+    return [item for item in items if isinstance(item, dict)]
+
+
+def fetch_eval_run_detail(
+    *,
+    run_id: str,
+    base_url: str,
+    api_key: str,
+    timeout_seconds: float = DEFAULT_ANALYTICS_TIMEOUT_SECONDS,
+    client: httpx.Client | None = None,
+) -> dict[str, Any] | None:
+    """Fetch a single evaluation run summary from GET /eval/runs/{run_id}."""
+    clean_url = (base_url or DEFAULT_GATEWAY_URL).strip().rstrip("/")
+    clean_key = (api_key or "").strip()
+    if not clean_key:
+        raise GatewayBackendError("Gateway API key is not configured.")
+
+    own_client = client is None
+    active_client = client or httpx.Client(timeout=timeout_seconds)
+    try:
+        payload = _analytics_get_json(
+            f"{clean_url}/eval/runs/{run_id}",
+            base_url=clean_url,
+            api_key=clean_key,
+            client=active_client,
+            allow_not_found=True,
+        )
+    finally:
+        if own_client:
+            active_client.close()
+
+    if payload is None:
+        return None
+    if not isinstance(payload, dict):
+        raise GatewayBackendError("Gateway backend returned an invalid evaluation run payload.")
+    return payload
+
+
 def _analytics_get_json(
     url: str,
     *,

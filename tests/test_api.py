@@ -650,6 +650,101 @@ def test_chat_use_agent_422_for_bad_body() -> None:
     assert response.status_code == 422
 
 
+def test_eval_endpoints_require_auth_and_return_safe_summaries(tmp_path) -> None:
+    from app.database.connection import create_db_engine
+    from app.database.repository import Repository
+
+    db_path = tmp_path / "eval.db"
+    settings = make_settings(database_url=f"sqlite:///{db_path}")
+    engine = create_db_engine(settings.database_url)
+    repository = Repository(engine)
+    repository.create_tables()
+    repository.create_run(
+        run_id="run-a",
+        strategy="auto",
+        dataset_name="eval/test.json",
+        dataset_sha256="a" * 64,
+        planned_cases=1,
+        started_at="2026-12-20T00:00:00.000+00:00",
+    )
+    repository.save_result(
+        run_id="run-a",
+        test_case_id="T001",
+        request_id="req-1",
+        strategy="auto",
+        category="agent",
+        expected_category="complex",
+        router_category="complex",
+        rule_passed=False,
+        required_fact_score=0.0,
+        final_status="NEEDS_REVIEW",
+        tool_correct=True,
+        args_correct=True,
+        reason="synthetic reason",
+        answer_excerpt="synthetic excerpt",
+    )
+    repository.record_request(
+        request={
+            "request_id": "req-1",
+            "created_at": "2026-12-20T00:01:00.000+00:00",
+            "strategy": "auto",
+            "question": "SECRET_QUESTION",
+            "response": "SECRET_RESPONSE",
+            "category": "agent",
+            "route_reason": "test",
+            "final_model": "m-complex",
+            "status": 200,
+            "latency_ms": 10.0,
+            "fallback_used": False,
+            "cache_hit": False,
+            "eval_run_id": "run-a",
+        },
+        llm_calls=[
+            {
+                "request_id": "req-1",
+                "created_at": "2026-12-20T00:01:00.000+00:00",
+                "purpose": "answer",
+                "model": "m-complex",
+                "attempt": 1,
+                "status": "ok",
+                "error_type": None,
+                "latency_ms": 10.0,
+                "input_tokens": 10,
+                "output_tokens": 5,
+                "estimated_cost": 0.01,
+                "price_missing": False,
+                "eval_run_id": "run-a",
+            }
+        ],
+        tool_executions=[],
+    )
+    engine.dispose()
+
+    client = make_client(settings=settings)
+
+    assert client.get("/eval/runs").status_code == 401
+    assert client.get("/eval/runs/run-a").status_code == 401
+
+    listing = client.get("/eval/runs", headers=auth_headers())
+    assert listing.status_code == 200
+    assert listing.json()["items"][0]["run_id"] == "run-a"
+    assert "SECRET_QUESTION" not in str(listing.json())
+
+    detail = client.get("/eval/runs/run-a", headers=auth_headers())
+    assert detail.status_code == 200
+    payload = detail.json()
+    assert payload["run_id"] == "run-a"
+    assert payload["counts"]["counts"]["NEEDS_REVIEW"] == 1
+    assert payload["by_category"]["agent"]["total"] == 1
+    assert payload["agent_accuracy"]["tool"] == 1.0
+    assert payload["failed_cases"][0]["case_id"] == "T001"
+    assert "SECRET_QUESTION" not in str(payload)
+    assert "SECRET_RESPONSE" not in str(payload)
+
+    missing = client.get("/eval/runs/nope", headers=auth_headers())
+    assert missing.status_code == 404
+
+
 def test_chat_oversized_raw_body_returns_413_before_json_parse() -> None:
     client = make_client(provider=FakeProvider())
     # Invalid JSON larger than MAX_REQUEST_BODY_BYTES (32 KiB) must still return 413, not 400.

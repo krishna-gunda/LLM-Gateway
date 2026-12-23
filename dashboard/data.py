@@ -749,6 +749,63 @@ def _hash_mismatches(runs: list[dict[str, Any]]) -> list[str]:
     ]
 
 
+def _eval_run_from_remote(payload: dict[str, Any]) -> dict[str, Any]:
+    failed_cases = payload.get("failed_cases") or []
+    if not isinstance(failed_cases, list):
+        failed_cases = []
+    return {
+        "run_id": str(payload.get("run_id")),
+        "strategy": str(payload.get("strategy") or "unknown"),
+        "complete": bool(payload.get("complete")),
+        "counts": payload.get("counts") or {"counts": {}, "rate": None, "interval": None},
+        "by_category": payload.get("by_category") or {},
+        "agent_accuracy": payload.get("agent_accuracy") or {"tool": None, "tool_n": 0, "args": None, "args_n": 0},
+        "router_accuracy": payload.get("router_accuracy"),
+        "router_n": int(payload.get("router_n") or 0),
+        "failed_cases": pd.DataFrame([row for row in failed_cases if isinstance(row, dict)]),
+        "unlinked_requests": int(payload.get("unlinked_requests") or 0),
+        "unlinked_cost": str(payload.get("unlinked_cost") or "N/A"),
+        "hashes": payload.get("hashes") or {},
+    }
+
+
+def _evaluations_remote(
+    *,
+    selected_run_ids: Sequence[str] | None,
+    start_date: date | None,
+    end_date: date | None,
+) -> dict[str, Any]:
+    remote = _remote_config()
+    if remote is None:
+        raise FileNotFoundError("Database file does not exist")
+    base_url, api_key = remote
+    with httpx.Client(timeout=chat_client.DEFAULT_ANALYTICS_TIMEOUT_SECONDS) as client:
+        all_runs = chat_client.fetch_eval_runs(base_url=base_url, api_key=api_key, client=client)
+        run_ids = set(selected_run_ids or ())
+        selected = [
+            run
+            for run in all_runs
+            if (selected_run_ids is None or str(run.get("run_id")) in run_ids)
+            and _in_date_range(run, start_date, end_date)
+        ]
+        run_data = []
+        for run in selected:
+            detail = chat_client.fetch_eval_run_detail(
+                run_id=str(run["run_id"]),
+                base_url=base_url,
+                api_key=api_key,
+                client=client,
+            )
+            if detail is not None:
+                run_data.append(_eval_run_from_remote(detail))
+    return {
+        "error": None,
+        "available_runs": all_runs,
+        "runs": run_data,
+        "hash_mismatches": _hash_mismatches(run_data),
+    }
+
+
 def evaluations(
     database_url: str,
     prices_path: str,
@@ -760,60 +817,69 @@ def evaluations(
 ) -> dict[str, Any]:
     try:
         prices = load_prices(prices_path)
-        with _repository(database_url) as repository:
-            all_runs = repository.list_eval_runs()
-            run_ids = set(selected_run_ids or ())
-            selected = [
-                run for run in all_runs
-                if (selected_run_ids is None or run["run_id"] in run_ids)
-                and _in_date_range(run, start_date, end_date)
-            ]
-            run_data = []
-            for db_run in selected:
-                run_id = str(db_run["run_id"])
-                meta = load_meta(run_id, results_dir)
-                collected = _collect_run(
-                    run_id=run_id,
-                    repository=repository,
-                    meta=meta,
-                    prices=prices,
-                )
-                results = collected["results"]
-                failed_cases = [
-                    {
-                        "case_id": row["test_case_id"],
-                        "status": _effective_status(row),
-                        "reason": row.get("reason"),
-                        "answer_excerpt": row.get("answer_excerpt"),
-                    }
-                    for row in results
-                    if _effective_status(row) in {"FAIL", "NEEDS_REVIEW"}
+        try:
+            with _repository(database_url) as repository:
+                all_runs = repository.list_eval_runs()
+                run_ids = set(selected_run_ids or ())
+                selected = [
+                    run for run in all_runs
+                    if (selected_run_ids is None or run["run_id"] in run_ids)
+                    and _in_date_range(run, start_date, end_date)
                 ]
-                run_data.append(
-                    {
-                        "run_id": run_id,
-                        "strategy": collected["strategy"],
-                        "complete": _run_complete(collected, results),
-                        "counts": _summary(results),
-                        "by_category": _by_category(results),
-                        "agent_accuracy": _agent_accuracy(results),
-                        "router_accuracy": _router_accuracy(results),
-                        "router_n": sum(
-                            1 for row in results
-                            if row.get("expected_category") in {"simple", "medium", "complex"}
-                        ),
-                        "failed_cases": pd.DataFrame(failed_cases),
-                        "unlinked_requests": len(collected["unlinked_requests"]),
-                        "unlinked_cost": collected["unlinked_cost"].text,
-                        "hashes": _run_hashes(collected, meta),
-                    }
-                )
-        return {
-            "error": None,
-            "available_runs": all_runs,
-            "runs": run_data,
-            "hash_mismatches": _hash_mismatches(run_data),
-        }
+                run_data = []
+                for db_run in selected:
+                    run_id = str(db_run["run_id"])
+                    meta = load_meta(run_id, results_dir)
+                    collected = _collect_run(
+                        run_id=run_id,
+                        repository=repository,
+                        meta=meta,
+                        prices=prices,
+                    )
+                    results = collected["results"]
+                    failed_cases = [
+                        {
+                            "case_id": row["test_case_id"],
+                            "status": _effective_status(row),
+                            "reason": row.get("reason"),
+                            "answer_excerpt": row.get("answer_excerpt"),
+                        }
+                        for row in results
+                        if _effective_status(row) in {"FAIL", "NEEDS_REVIEW"}
+                    ]
+                    run_data.append(
+                        {
+                            "run_id": run_id,
+                            "strategy": collected["strategy"],
+                            "complete": _run_complete(collected, results),
+                            "counts": _summary(results),
+                            "by_category": _by_category(results),
+                            "agent_accuracy": _agent_accuracy(results),
+                            "router_accuracy": _router_accuracy(results),
+                            "router_n": sum(
+                                1 for row in results
+                                if row.get("expected_category") in {"simple", "medium", "complex"}
+                            ),
+                            "failed_cases": pd.DataFrame(failed_cases),
+                            "unlinked_requests": len(collected["unlinked_requests"]),
+                            "unlinked_cost": collected["unlinked_cost"].text,
+                            "hashes": _run_hashes(collected, meta),
+                        }
+                    )
+            return {
+                "error": None,
+                "available_runs": all_runs,
+                "runs": run_data,
+                "hash_mismatches": _hash_mismatches(run_data),
+            }
+        except FileNotFoundError:
+            return _evaluations_remote(
+                selected_run_ids=selected_run_ids,
+                start_date=start_date,
+                end_date=end_date,
+            )
+    except chat_client.GatewayBackendError as exc:
+        return {"error": str(exc), "available_runs": [], "runs": [], "hash_mismatches": []}
     except (OSError, sqlite3.Error, SQLAlchemyError, ValueError) as exc:
         return {"error": _database_error(exc), "available_runs": [], "runs": [], "hash_mismatches": []}
 
